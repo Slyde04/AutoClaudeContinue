@@ -12,8 +12,9 @@ from pathlib import Path
 APP_NAME = "AutoClaudeContinue"
 DEFAULT_AUMID = "Claude_pzs8sxrjxfjjc!Claude"
 DEFAULT_CHATGPT_AUMID = "OpenAI.Codex_2p2nqsd0c76g0!App"
+DEFAULT_TERMINAL_RESTORE_COMMAND = "opencode --session {session_id}"
 
-APP_TARGETS = ("claude", "chatgpt", "auto")
+APP_TARGETS = ("claude", "chatgpt", "terminal", "auto")
 THEMES = ("dark", "light")
 UI_SCALES = (90, 100, 110, 125)
 
@@ -47,6 +48,12 @@ class Config:
     pause_when_locked: bool = True
     claude_aumid: str = DEFAULT_AUMID
     chatgpt_aumid: str = DEFAULT_CHATGPT_AUMID
+    terminal_title: str = ""
+    terminal_tab: str = ""
+    terminal_session_id: str = ""
+    terminal_restore_command: str = DEFAULT_TERMINAL_RESTORE_COMMAND
+    terminal_working_dir: str = ""
+    terminal_ready_seconds: int = 12
 
     def validated(self) -> "Config":
         poll = _clamp(int(self.poll_seconds), 60, 86400)
@@ -54,6 +61,18 @@ class Config:
         grace = _clamp(int(self.active_grace_seconds), 0, 3600)
         message = (self.message or "").strip() or "continue"
         chat = (self.chat_name or "").strip()
+        terminal_title = (self.terminal_title or "").strip()
+        terminal_tab = (self.terminal_tab or "").strip()
+        terminal_session_id = (self.terminal_session_id or "").strip()
+        terminal_restore_command = (
+            self.terminal_restore_command or ""
+        ).strip() or DEFAULT_TERMINAL_RESTORE_COMMAND
+        terminal_working_dir = (self.terminal_working_dir or "").strip()
+        try:
+            terminal_ready_seconds = int(self.terminal_ready_seconds)
+        except (TypeError, ValueError):
+            terminal_ready_seconds = 12
+        terminal_ready_seconds = _clamp(terminal_ready_seconds, 3, 120)
         target = (self.app_target or "claude").strip().lower()
         if target not in APP_TARGETS:
             target = "claude"
@@ -98,6 +117,12 @@ class Config:
             pause_when_locked=bool(self.pause_when_locked),
             claude_aumid=(self.claude_aumid or "").strip() or DEFAULT_AUMID,
             chatgpt_aumid=(self.chatgpt_aumid or "").strip() or DEFAULT_CHATGPT_AUMID,
+            terminal_title=terminal_title,
+            terminal_tab=terminal_tab,
+            terminal_session_id=terminal_session_id,
+            terminal_restore_command=terminal_restore_command,
+            terminal_working_dir=terminal_working_dir,
+            terminal_ready_seconds=terminal_ready_seconds,
         )
 
 
@@ -171,7 +196,7 @@ class ConfigStore:
 
     def _load(self) -> Config:
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_text(encoding="utf-8-sig")
             data = json.loads(raw)
         except (OSError, ValueError):
             return Config().validated()

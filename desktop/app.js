@@ -39,13 +39,18 @@
     misc: ["Misc", "About the app, its creator, and the license."],
   };
 
-  const APP_LABELS = { claude: "Claude", chatgpt: "ChatGPT", auto: "Automatic" };
+  const APP_LABELS = {
+    claude: "Claude",
+    chatgpt: "ChatGPT",
+    terminal: "Terminal",
+    auto: "Automatic",
+  };
   const UI_SCALES = [90, 100, 110, 125];
 
   const ui = {
     apiBase: "",
     token: "",
-    version: "1.2.0",
+    version: "1.5.0",
     config: null,
     state: null,
     activity: [],
@@ -219,7 +224,7 @@
     ui.chatAppLabel = snapshot.chat_app_label || "";
 
     $("version-label").textContent = `v${ui.version}`;
-    $("license-subtitle").textContent = `AutoClaudeContinue · v${ui.version} · KutaOS`;
+    $("license-subtitle").textContent = `AutoClaudeContinue v${ui.version} by KutaOS`;
 
     applyTheme(ui.config.theme || "dark", false);
     applyScale(ui.config.ui_scale || 100, false);
@@ -294,8 +299,7 @@
     if (kind === "chats") {
       ui.chats = Array.isArray(payload.chats) ? payload.chats : [];
       ui.chatAppLabel = payload.app_label || "";
-      $("refresh-chats").disabled = false;
-      $("refresh-chats").textContent = "Refresh";
+      setChatsBusy(false);
       renderChats();
       return;
     }
@@ -366,6 +370,12 @@
       );
     });
 
+    const terminalTarget = (config.app_target || "claude") === "terminal";
+    const terminalCard = $("terminal-card");
+    if (terminalCard) terminalCard.hidden = !terminalTarget;
+    const chatRow = $("chat-row");
+    if (chatRow) chatRow.hidden = terminalTarget;
+
     setSwitch($("detection-switch"), config.detection_enabled !== false);
     $("detection-label").textContent =
       config.detection_enabled !== false ? "Detection on" : "Detection off";
@@ -402,6 +412,31 @@
     setInputWhenIdle(
       $("grace-input"),
       String(config.active_grace_seconds ?? 20),
+      preserveFocus,
+    );
+    setInputWhenIdle(
+      $("terminal-title-input"),
+      String(config.terminal_title ?? ""),
+      preserveFocus,
+    );
+    setInputWhenIdle(
+      $("terminal-session-input"),
+      String(config.terminal_session_id ?? ""),
+      preserveFocus,
+    );
+    setInputWhenIdle(
+      $("terminal-command-input"),
+      String(config.terminal_restore_command ?? ""),
+      preserveFocus,
+    );
+    setInputWhenIdle(
+      $("terminal-dir-input"),
+      String(config.terminal_working_dir ?? ""),
+      preserveFocus,
+    );
+    setInputWhenIdle(
+      $("terminal-ready-input"),
+      String(config.terminal_ready_seconds ?? 12),
       preserveFocus,
     );
 
@@ -461,30 +496,45 @@
   function renderChats(force = false) {
     if (!ui.config) return;
     const current = ui.config.chat_name || "";
+    const tab = ui.config.terminal_tab || "";
     const values = ["", ...ui.chats];
     if (current && !values.includes(current)) values.splice(1, 0, current);
-    const key = JSON.stringify([values, current]);
+    if (tab && !values.includes(tab)) values.splice(1, 0, tab);
+    const key = JSON.stringify([values, current, tab]);
     if (!force && key === ui.lastChats) {
       updateChatHint();
       return;
     }
     ui.lastChats = key;
-    const select = $("chat-select");
+    fillSelect($("chat-select"), values, current, "Current chat");
+    fillSelect($("terminal-tab-select"), values, tab, "Current tab");
+    updateChatHint();
+  }
+
+  function fillSelect(select, values, selected, firstLabel) {
+    if (!select) return;
     select.innerHTML = "";
     values.forEach((value, index) => {
       const option = document.createElement("option");
       option.value = value;
-      option.textContent = index === 0 ? "Current chat" : value;
+      option.textContent = index === 0 ? firstLabel : value;
       select.appendChild(option);
     });
-    select.value = current;
-    updateChatHint();
+    select.value = selected;
   }
 
   function updateChatHint() {
-    const hint = $("chat-hint");
+    const terminal = Boolean(ui.config && ui.config.app_target === "terminal");
+    const hint = terminal ? $("terminal-tab-hint") : $("chat-hint");
+    if (!hint) return;
     if (ui.chats.length) {
-      hint.textContent = `${ui.chats.length} chats found in the sidebar.`;
+      hint.textContent = terminal
+        ? `${ui.chats.length} terminal tabs found.`
+        : `${ui.chats.length} chats found in the sidebar.`;
+    } else if (terminal) {
+      hint.textContent = ui.chatAppLabel
+        ? `${ui.chatAppLabel} is open, but no tabs were readable.`
+        : "Use the currently active terminal tab, or refresh to list tabs.";
     } else if (ui.config && ui.config.chat_name) {
       hint.textContent = `Using "${ui.config.chat_name}" from your settings.`;
     } else if (ui.chatAppLabel) {
@@ -543,7 +593,9 @@
       remove.type = "button";
       remove.className = "attachment-remove";
       remove.title = "Remove image";
-      remove.textContent = "×";
+      remove.setAttribute("aria-label", "Remove image");
+      remove.innerHTML =
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>';
       remove.addEventListener("click", () => removeAttachment(path));
 
       row.append(thumb, name, remove);
@@ -641,13 +693,13 @@
     const state = ui.state || {};
     if (state.state === "disabled") {
       label.textContent = "Paused";
-      label.className = "countdown text-gray";
+      label.className = "countdown is-quiet text-gray";
       caption.textContent = "detection is off";
       return;
     }
     if (state.state === "starting" || !ui.bootstrapDone) {
       label.textContent = "—";
-      label.className = "countdown";
+      label.className = "countdown is-quiet";
       caption.textContent = "starting";
       return;
     }
@@ -662,7 +714,13 @@
 
     if (!target) {
       label.textContent = "—";
-      label.className = `countdown ${state.state === "not_found" ? "text-gray" : ""}`;
+      const quietTone =
+        state.state === "error"
+          ? "text-red"
+          : state.state === "not_found" || state.state === "not_ready"
+            ? "text-gray"
+            : "";
+      label.className = `countdown is-quiet ${quietTone}`;
       const captions = {
         idle: "no active limit",
         sent: "message sent",
@@ -849,17 +907,27 @@
     }
   }
 
+  function setChatsBusy(busy) {
+    ["refresh-chats", "refresh-terminal-tabs"].forEach((id) => {
+      const button = $(id);
+      if (!button) return;
+      button.disabled = busy;
+      button.textContent = busy ? "Reading…" : "Refresh";
+    });
+  }
+
   async function refreshChats(silent = false) {
+    const terminal = Boolean(ui.config && ui.config.app_target === "terminal");
+    const hint = terminal ? $("terminal-tab-hint") : $("chat-hint");
     if (!silent) {
-      const button = $("refresh-chats");
-      button.disabled = true;
-      button.textContent = "Reading…";
-      $("chat-hint").textContent = "Reading the sidebar…";
+      setChatsBusy(true);
+      if (hint) {
+        hint.textContent = terminal
+          ? "Reading terminal tabs…"
+          : "Reading the sidebar…";
+      }
       if (ui.chatsTimer) clearTimeout(ui.chatsTimer);
-      ui.chatsTimer = setTimeout(() => {
-        button.disabled = false;
-        button.textContent = "Refresh";
-      }, 5000);
+      ui.chatsTimer = setTimeout(() => setChatsBusy(false), 5000);
     }
     try {
       await api("/api/chats/refresh", { method: "POST", body: {} });
@@ -1154,6 +1222,59 @@
           : "Using the currently open chat.",
       });
     });
+
+    $("refresh-terminal-tabs").addEventListener("click", () =>
+      refreshChats(false),
+    );
+    $("terminal-tab-select").addEventListener("change", (event) => {
+      const name = event.target.value;
+      saveConfig({ terminal_tab: name });
+      appendActivity({
+        time: timeStamp(),
+        message: name
+          ? `Terminal tab set to "${name}".`
+          : "Using the active terminal tab.",
+      });
+    });
+
+    [
+      ["terminal-title-input", "terminal_title", "Terminal window title"],
+      ["terminal-session-input", "terminal_session_id", "Terminal session"],
+      [
+        "terminal-command-input",
+        "terminal_restore_command",
+        "Terminal restore command",
+      ],
+      [
+        "terminal-dir-input",
+        "terminal_working_dir",
+        "Terminal working directory",
+      ],
+    ].forEach(([id, field, label]) => {
+      const input = $(id);
+      if (!input) return;
+      input.addEventListener("change", async () => {
+        await saveConfig({ [field]: input.value.trim() });
+        appendActivity({
+          time: timeStamp(),
+          message: `${label} updated.`,
+        });
+      });
+      input.addEventListener("keydown", submitOnEnter);
+    });
+
+    $("terminal-ready-input").addEventListener("change", async () => {
+      const value = Number.parseInt($("terminal-ready-input").value, 10);
+      if (!Number.isFinite(value) || value < 3 || value > 120) {
+        $("terminal-ready-input").value = String(
+          ui.config ? ui.config.terminal_ready_seconds ?? 12 : 12,
+        );
+        showToast("Ready wait must be 3–120 seconds.", true);
+        return;
+      }
+      await saveConfig({ terminal_ready_seconds: value });
+    });
+    $("terminal-ready-input").addEventListener("keydown", submitOnEnter);
 
     $("paste-images").addEventListener("click", pasteImages);
     $("add-images").addEventListener("click", pickImages);

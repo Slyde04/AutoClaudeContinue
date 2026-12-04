@@ -7,7 +7,7 @@ import sys
 import uiautomation as auto
 
 from .app import main as run_app
-from .apps import ALL_ADAPTERS, CHATGPT, CLAUDE
+from .apps import CHATGPT, CLAUDE, TERMINAL
 from .rate_limit import format_reset_time
 
 
@@ -62,8 +62,10 @@ def diagnose(target: str = "all") -> int:
         adapters = (CLAUDE,)
     elif target == "chatgpt":
         adapters = (CHATGPT,)
+    elif target == "terminal":
+        adapters = (TERMINAL,)
     else:
-        adapters = ALL_ADAPTERS
+        adapters = (CLAUDE, CHATGPT, TERMINAL)
 
     results: list[int] = []
     with auto.UIAutomationInitializerInThread():

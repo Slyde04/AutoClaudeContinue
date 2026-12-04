@@ -26,7 +26,13 @@ from .input_safety import (
     set_clipboard_text,
 )
 from .process_info import window_belongs_to
-from .rate_limit import LimitInfo, limit_info, limit_is_active, looks_like_limit
+from .rate_limit import (
+    LimitInfo,
+    limit_info,
+    limit_is_active,
+    looks_like_limit,
+    parse_reset_time,
+)
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +120,28 @@ _EXCLUDED_SIDEBAR_NAMES = {
     "customize",
     "pinned",
     "recents",
+    "sections",
+    "custom sections",
+    "new section",
+    "create section",
+    "section actions",
+    "section name",
+    "section options",
+    "section menu",
+    "section list",
+    "collapse section",
+    "collapse others",
+    "expand section",
+    "move to section",
+    "remove from section",
+    "rename section",
+    "delete section",
+    "draggable section",
+    "nothing here yet",
+    "older items aren’t shown here",
+    "older items aren't shown here",
+    "chats",
+    "all chats",
     "view all",
     "filter and group recents",
     "new from a template",
@@ -124,6 +152,13 @@ _EXCLUDED_SIDEBAR_NAMES = {
 _EXCLUDED_PREFIXES = (
     "toggle sessions for ",
     "more options for ",
+    "section actions for ",
+    "toggle section ",
+    "collapse section ",
+    "expand section ",
+    "move to section ",
+    "move to group ",
+    "new section in ",
 )
 
 _STRONG_BANNER_RE = re.compile(
@@ -176,6 +211,10 @@ class UiSnapshot:
     text_nodes: list[TextNode] = field(default_factory=list)
     button_rects: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
     processing: bool = False
+    # Terminal targets expose their whole buffer as plain text instead of a
+    # structured accessibility tree.  Keeping it on the snapshot lets the
+    # automator and diagnostics share one read.
+    raw_text: str = ""
 
 
 @dataclass
@@ -746,6 +785,12 @@ def _best_limit_text(texts: list[str]) -> str | None:
             unique.append(text)
     candidates = [text for text in unique if looks_like_limit(text)]
     if candidates:
+        # A banner often has a short headline with the reset time and a
+        # longer explanatory sentence.  Prefer the one that actually tells us
+        # when sending can resume, even if it is shorter.
+        timed = [text for text in candidates if parse_reset_time(text) is not None]
+        if timed:
+            return max(timed, key=len)
         return max(candidates, key=len)
     joined = " ".join(unique)
     if joined and looks_like_limit(joined):
@@ -817,25 +862,13 @@ def list_sidebar_chats(window: auto.Control) -> list[str]:
 
     # Claude exposes more than one group named "Sidebar" (one is a tiny
     # mode-switcher in the title bar).  Pick the largest one.
-    sidebars: list[tuple[int, auto.Control]] = []
-    for control in _walk(window, max_depth=45, max_nodes=5000):
-        try:
-            if (
-                control.ControlType == auto.ControlType.GroupControl
-                and (control.Name or "").strip() == "Sidebar"
-            ):
-                rect = _control_rect(control)
-                area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
-                sidebars.append((area, control))
-        except Exception:
-            continue
-    if not sidebars:
+    sidebar = _largest_sidebar(window)
+    if sidebar is None:
         return []
-    sidebars.sort(key=lambda item: item[0], reverse=True)
-    sidebar = sidebars[0][1]
+    _expand_collapsed_sections(sidebar)
 
     found: list[tuple[int, str]] = []
-    for control in _walk(sidebar, max_depth=25, max_nodes=3000):
+    for control in _walk(sidebar, max_depth=40, max_nodes=6000):
         try:
             if control.ControlType != auto.ControlType.ButtonControl:
                 continue
@@ -890,9 +923,13 @@ def _is_chat_button(control: auto.Control, name: str) -> bool:
         return False
     if any(low.startswith(prefix) for prefix in _EXCLUDED_PREFIXES):
         return False
+    # Section headings are disclosure buttons: expanding/collapsing them must
+    # never be mistaken for opening a chat with the same label.
+    if _has_expand_collapse(control):
+        return False
     classes: list[str] = []
     current = control
-    for _ in range(10):
+    for _ in range(16):
         try:
             current = current.GetParentControl()
             if current is None:
@@ -942,7 +979,7 @@ def _find_chat_button(window: auto.Control, name: str) -> auto.Control | None:
     buttons: list[auto.Control] = []
     sidebar = _largest_sidebar(window)
     source = sidebar if sidebar is not None else window
-    for control in _walk(source, max_depth=30, max_nodes=5000):
+    for control in _walk(source, max_depth=45, max_nodes=8000):
         try:
             if control.ControlType != auto.ControlType.ButtonControl:
                 continue
@@ -985,6 +1022,55 @@ def _largest_sidebar(window: auto.Control) -> auto.Control | None:
         return None
     sidebars.sort(key=lambda item: item[0], reverse=True)
     return sidebars[0][1]
+
+
+def _has_expand_collapse(control: auto.Control) -> bool:
+    """True when the control is a disclosure header (a sidebar section)."""
+
+    try:
+        pattern = control.GetPattern(auto.PatternId.ExpandCollapsePattern)
+        if pattern is None:
+            return False
+        pattern.ExpandCollapseState
+        return True
+    except Exception:
+        return False
+
+
+def _expand_collapsed_sections(root: auto.Control, limit: int = 12) -> int:
+    """Expand collapsed sidebar sections so their chats enter the UIA tree.
+
+    Claude and ChatGPT hide the contents of a collapsed section from UI
+    Automation entirely.  Expanding through the pattern is silent: it does not
+    move focus, scroll the list, or open a chat.
+    """
+
+    expanded = 0
+    for control in _walk(root, max_depth=40, max_nodes=5000):
+        try:
+            if control.ControlType not in (
+                auto.ControlType.ButtonControl,
+                auto.ControlType.GroupControl,
+                auto.ControlType.ListItemControl,
+                auto.ControlType.TreeItemControl,
+            ):
+                continue
+            pattern = control.GetPattern(auto.PatternId.ExpandCollapsePattern)
+            if pattern is None:
+                continue
+            if pattern.ExpandCollapseState != auto.ExpandCollapseState.Collapsed:
+                continue
+            pattern.Expand()
+            expanded += 1
+            time.sleep(0.08)
+        except Exception:
+            continue
+        if expanded >= limit:
+            break
+    if expanded:
+        log.info("Expanded %d collapsed sidebar section(s)", expanded)
+        time.sleep(0.15)
+    return expanded
 
 
 def _sidebar_rect(window: auto.Control) -> tuple[int, int, int, int] | None:
@@ -1060,10 +1146,19 @@ def select_chat(window: auto.Control, chat_name: str) -> tuple[bool, str]:
     if not chat_name:
         return True, "Using the currently open chat"
 
+    sidebar = _largest_sidebar(window)
+    if sidebar is not None:
+        _expand_collapsed_sections(sidebar)
+
     button = _locate_chat(window, chat_name)
     if button is None:
         for down, pages in ((True, 8), (False, 12), (True, 8)):
             _scroll_sidebar(window, down=down, pages=pages)
+            # Virtualized lists only expose the sections near the viewport, so
+            # expand again after each scroll.
+            sidebar = _largest_sidebar(window)
+            if sidebar is not None:
+                _expand_collapsed_sections(sidebar)
             button = _locate_chat(window, chat_name, attempts=2, delay=0.4)
             if button is not None:
                 break

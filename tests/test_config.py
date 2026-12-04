@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from autoclaude_continue.config import ConfigStore
+from autoclaude_continue.config import (
+    DEFAULT_TERMINAL_RESTORE_COMMAND,
+    ConfigStore,
+)
 
 
 class ConfigStoreTests(unittest.TestCase):
@@ -87,6 +90,43 @@ class ConfigStoreTests(unittest.TestCase):
         again = ConfigStore(self.path).get()
         self.assertEqual(again.app_target, "chatgpt")
         self.assertEqual(again.poll_seconds, 120)
+
+    def test_terminal_target_and_settings_are_validated(self):
+        self.write(
+            {
+                "app_target": "terminal",
+                "terminal_title": "  OC |  ",
+                "terminal_tab": "  OC | Project  ",
+                "terminal_session_id": "  ses_123  ",
+                "terminal_restore_command": "   ",
+                "terminal_working_dir": "  D:\\Projects\\App  ",
+                "terminal_ready_seconds": 500,
+            }
+        )
+        config = ConfigStore(self.path).get()
+        self.assertEqual(config.app_target, "terminal")
+        self.assertEqual(config.terminal_title, "OC |")
+        self.assertEqual(config.terminal_tab, "OC | Project")
+        self.assertEqual(config.terminal_session_id, "ses_123")
+        self.assertEqual(
+            config.terminal_restore_command,
+            DEFAULT_TERMINAL_RESTORE_COMMAND,
+        )
+        self.assertEqual(config.terminal_working_dir, "D:\\Projects\\App")
+        self.assertEqual(config.terminal_ready_seconds, 120)
+
+    def test_terminal_ready_seconds_has_a_safe_minimum(self):
+        self.write({"terminal_ready_seconds": 0})
+        self.assertEqual(ConfigStore(self.path).get().terminal_ready_seconds, 3)
+
+    def test_config_with_a_utf8_bom_is_read(self):
+        self.path.write_text(
+            json.dumps({"app_target": "terminal", "terminal_title": "OC |"}),
+            encoding="utf-8-sig",
+        )
+        config = ConfigStore(self.path).get()
+        self.assertEqual(config.app_target, "terminal")
+        self.assertEqual(config.terminal_title, "OC |")
 
     def test_editing_the_draft_does_not_add_presets(self):
         self.write({"message": "continue", "saved_messages": ["continue"]})

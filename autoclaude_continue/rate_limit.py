@@ -73,6 +73,9 @@ _LIMIT_PATTERNS = (
     re.compile(r"\busage cap\b"),
     re.compile(r"\bmessage quota\b"),
     re.compile(r"\bdaily limit\b"),
+    # The ChatGPT desktop app pauses a chat when its plan limit is reached.
+    # This wording only appears in that banner, not in normal conversation.
+    re.compile(r"\bchat paused\b"),
     # Keep this specific: normal chat text such as "The rate limit resets at
     # 2:30 AM" must not be mistaken for a banner.
     re.compile(r"\byour limit (?:will )?resets?\b"),

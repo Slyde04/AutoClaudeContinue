@@ -48,7 +48,7 @@
             <span id="sidebar-dot" class="dot dot-green"></span>
             <span id="sidebar-status">Starting…</span>
           </div>
-          <div class="sidebar-version"><span id="version-label">v1.2.0</span> &middot; by KutaOS</div>
+          <div class="sidebar-version"><span id="version-label">v1.5.0</span> by KutaOS</div>
         </div>
       </aside>
 
@@ -65,10 +65,11 @@
           <section id="page-home" class="page is-active" aria-labelledby="page-title">
             <div class="home-scroll" id="home-scroll">
               <div class="controls">
-                <span class="eyebrow">WATCHING</span>
+                <span class="field-label">Watching</span>
                 <div class="segmented" id="target-home" role="group" aria-label="Target app">
                   <button type="button" data-target="claude">Claude</button>
                   <button type="button" data-target="chatgpt">ChatGPT</button>
+                  <button type="button" data-target="terminal">Terminal</button>
                   <button type="button" data-target="auto">Automatic</button>
                 </div>
                 <div class="controls-spacer"></div>
@@ -90,13 +91,12 @@
                   <h2 id="status-title">Starting AutoClaudeContinue</h2>
                   <p id="status-detail">Waking up the automation engine.</p>
                   <div class="status-meta">
-                    <span id="status-app">AutoClaudeContinue</span>
-                    <span class="meta-sep">&middot;</span>
-                    <span id="status-reset">No reset scheduled</span>
+                    <span id="status-app" class="status-app">AutoClaudeContinue</span>
+                    <span id="status-reset" class="status-reset">No reset scheduled</span>
                   </div>
                 </div>
                 <div class="status-right">
-                  <span class="eyebrow">RATE-LIMIT TIMER</span>
+                  <span class="field-label">Rate-limit timer</span>
                   <span id="countdown" class="countdown">—</span>
                   <span id="countdown-caption" class="countdown-caption">no active limit</span>
                 </div>
@@ -127,10 +127,12 @@
                     <div>
                       <h2>Images</h2>
                     </div>
-                    <span class="hint">Optional &middot; up to 8</span>
+                    <span class="hint">Optional, up to 8</span>
                   </div>
                   <div id="images-empty" class="empty-state">
-                    <span class="empty-plus">+</span>
+                    <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M12 5v14M5 12h14" />
+                    </svg>
                     <span class="empty-title">No images attached</span>
                     <span class="hint">Paste with Ctrl+V, or add files below</span>
                   </div>
@@ -173,18 +175,19 @@
                   <div class="setting-row">
                     <div class="setting-copy">
                       <span class="setting-label">Target app</span>
-                      <span class="setting-hint">Claude, ChatGPT, or whichever one shows a limit.</span>
+                      <span class="setting-hint">Claude, ChatGPT, a terminal agent, or whichever app shows a limit.</span>
                     </div>
                     <div class="setting-control">
                       <div class="segmented" id="target-settings" role="group" aria-label="Target app">
                         <button type="button" data-target="claude">Claude</button>
                         <button type="button" data-target="chatgpt">ChatGPT</button>
+                        <button type="button" data-target="terminal">Terminal</button>
                         <button type="button" data-target="auto">Automatic</button>
                       </div>
                     </div>
                   </div>
 
-                  <div class="setting-row">
+                  <div class="setting-row" id="chat-row">
                     <div class="setting-copy">
                       <span class="setting-label">Chat</span>
                       <span id="chat-hint" class="setting-hint">Use the currently open chat.</span>
@@ -217,6 +220,78 @@
                       <button type="button" id="dev-mode-switch" class="switch" role="switch" aria-checked="true" aria-label="Claude developer mode">
                         <span class="switch-knob"></span>
                       </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card section-card" id="terminal-card" hidden>
+                <div class="card-head">
+                  <h2>Terminal</h2>
+                  <p>Continue an agent that is running in Windows Terminal.</p>
+                </div>
+                <div class="card-body">
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="setting-label">Window title</span>
+                      <span class="setting-hint">Optional text that must appear in the terminal title. Leave empty to use any terminal.</span>
+                    </div>
+                    <div class="setting-control wide-control">
+                      <input id="terminal-title-input" class="text-input" type="text" placeholder="e.g. OC |" aria-label="Terminal window title" />
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="setting-label">Tab</span>
+                      <span id="terminal-tab-hint" class="setting-hint">Use the currently active terminal tab.</span>
+                    </div>
+                    <div class="setting-control chat-control">
+                      <select id="terminal-tab-select" class="select chat-select" aria-label="Terminal tab">
+                        <option value="">Current tab</option>
+                      </select>
+                      <button type="button" id="refresh-terminal-tabs" class="btn btn-outline btn-small">Refresh</button>
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="setting-label">Session ID</span>
+                      <span class="setting-hint">Optional. Restores this agent session before sending the message.</span>
+                    </div>
+                    <div class="setting-control wide-control">
+                      <input id="terminal-session-input" class="text-input" type="text" placeholder="e.g. ses_e3eb0ef49ffeIezgL5cHCACySS" aria-label="Terminal session ID" spellcheck="false" />
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="setting-label">Restore command</span>
+                      <span class="setting-hint">Used when a session ID is set. <code>{session_id}</code> is replaced.</span>
+                    </div>
+                    <div class="setting-control wide-control">
+                      <input id="terminal-command-input" class="text-input" type="text" placeholder="opencode --session {session_id}" aria-label="Terminal restore command" spellcheck="false" />
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="setting-label">Working directory</span>
+                      <span class="setting-hint">Optional folder for a restored session. Leave empty for the agent default.</span>
+                    </div>
+                    <div class="setting-control wide-control">
+                      <input id="terminal-dir-input" class="text-input" type="text" placeholder="D:\Projects\MyApp" aria-label="Terminal working directory" spellcheck="false" />
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="setting-copy">
+                      <span class="setting-label">Ready wait</span>
+                      <span class="setting-hint">How long to wait for a restored agent to appear before sending.</span>
+                    </div>
+                    <div class="setting-control unit-control">
+                      <input id="terminal-ready-input" class="text-input" type="number" min="3" max="120" step="1" value="12" />
+                      <span class="unit">sec</span>
                     </div>
                   </div>
                 </div>
@@ -395,7 +470,9 @@
                       <span class="link-title">YouTube</span>
                       <span class="link-sub">@Thekutamc</span>
                     </span>
-                    <span class="link-arrow">↗</span>
+                    <svg class="link-arrow" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M7 17 17 7M9 7h8v8" />
+                    </svg>
                   </button>
                   <button type="button" class="link-row" data-url="https://discord.gg/VgqfppxR7G">
                     <img src="assets/discord.png" alt="" />
@@ -403,7 +480,9 @@
                       <span class="link-title">Discord</span>
                       <span class="link-sub">discord.gg/VgqfppxR7G</span>
                     </span>
-                    <span class="link-arrow">↗</span>
+                    <svg class="link-arrow" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M7 17 17 7M9 7h8v8" />
+                    </svg>
                   </button>
                 </div>
               </div>
@@ -416,7 +495,7 @@
                 <div class="card-body">
                   <div class="license-summary">
                     <p>AutoClaudeContinue is licensed, not sold. You may use it yourself, but you may not copy, share, publish, resell, or bundle it — or reuse its code, design, or assets in another product.</p>
-                    <span>End User License Agreement &middot; Version 1.0</span>
+                    <span>End User License Agreement, Version 1.0</span>
                   </div>
                   <button type="button" id="read-license" class="btn btn-soft btn-small">Read license</button>
                 </div>
@@ -441,7 +520,7 @@
       <div class="license-head">
         <div>
           <h2>License Agreement</h2>
-          <p id="license-subtitle">AutoClaudeContinue &middot; KutaOS</p>
+          <p id="license-subtitle">AutoClaudeContinue by KutaOS</p>
         </div>
       </div>
       <pre id="license-body" class="license-body" tabindex="0"></pre>

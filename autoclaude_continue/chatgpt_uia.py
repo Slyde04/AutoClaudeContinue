@@ -23,7 +23,9 @@ from .claude_uia import (
     UiSnapshot,
     _best_limit_text,
     _control_rect,
+    _expand_collapsed_sections,
     _get_cursor,
+    _has_expand_collapse,
     _invoke_or_click,
     _near_composer_area,
     _set_cursor,
@@ -41,7 +43,12 @@ from .input_safety import (
     set_clipboard_text,
 )
 from .process_info import window_belongs_to
-from .rate_limit import limit_info, limit_is_active, looks_like_limit
+from .rate_limit import (
+    limit_info,
+    limit_is_active,
+    looks_like_limit,
+    parse_reset_time,
+)
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +82,28 @@ _EXCLUDED_SIDEBAR_NAMES = {
     "project sidebar options",
     "add new project",
     "recents",
+    "pinned",
+    "sections",
+    "custom sections",
+    "new section",
+    "create section",
+    "section actions",
+    "section name",
+    "section options",
+    "section menu",
+    "section list",
+    "collapse section",
+    "collapse others",
+    "expand section",
+    "move to section",
+    "remove from section",
+    "rename section",
+    "delete section",
+    "draggable section",
+    "nothing here yet",
+    "no chats yet",
+    "chats",
+    "all chats",
     "chat sidebar options",
     "filter chats and work",
     "free offer",
@@ -97,8 +126,14 @@ _EXCLUDED_SIDEBAR_NAMES = {
 }
 _EXCLUDED_PREFIXES = (
     "project actions for ",
+    "section actions for ",
     "new chat in ",
     "start new chat in ",
+    "new section in ",
+    "toggle section ",
+    "collapse section ",
+    "expand section ",
+    "move to section ",
     "chat actions",
     "pin chat",
     "remove image",
@@ -367,10 +402,12 @@ def _choose_limit_text(
     height = max(1, bottom - top)
     bottom_y = top + int(height * 0.45)
 
-    bottom_texts = [node.name for node in nodes if node.top >= bottom_y]
-    found = _best_limit_text([text for text in bottom_texts if looks_like_limit(text)])
+    bottom_texts = [node for node in nodes if node.top >= bottom_y]
+    found = _best_limit_text(
+        [node.name for node in bottom_texts if looks_like_limit(node.name)]
+    )
     if found:
-        return found
+        return _with_reset_context(found, bottom_texts)
 
     if modal_open:
         cx = (left + right) // 2
@@ -406,6 +443,60 @@ def _choose_limit_text(
     return None
 
 
+_RESET_CONTEXT_RE = re.compile(
+    r"\b(?:reset|resets|return|returns|available|paused|try again|wait|until|again)\b",
+    re.IGNORECASE,
+)
+
+
+def _with_reset_context(found: str, nodes: list[TextNode]) -> str:
+    """Attach a nearby "resets at ..." line to the main limit sentence.
+
+    ChatGPT splits its pause banner into a short headline that carries the
+    reset time and a longer sentence that explains the limit.  The longer
+    sentence usually wins the "best limit text" vote, so the reset time must
+    be joined back in before parsing.
+    """
+
+    if parse_reset_time(found) is not None:
+        return found
+
+    wanted = re.sub(r"\s+", " ", found).strip().lower()
+    anchor: TextNode | None = None
+    for node in nodes:
+        name = re.sub(r"\s+", " ", node.name).strip().lower()
+        if not name:
+            continue
+        if name == wanted or (len(name) > 30 and (name in wanted or wanted in name)):
+            anchor = node
+            break
+    if anchor is None:
+        return found
+
+    nearby: list[tuple[int, str]] = []
+    for node in nodes:
+        if node is anchor:
+            continue
+        name = re.sub(r"\s+", " ", node.name).strip()
+        if not name or len(name) > 260:
+            continue
+        if not _RESET_CONTEXT_RE.search(name):
+            continue
+        if parse_reset_time(name) is None:
+            continue
+        if abs(node.center[1] - anchor.center[1]) > 140:
+            continue
+        if abs(node.center[0] - anchor.center[0]) > 420:
+            continue
+        nearby.append((abs(node.center[1] - anchor.center[1]), name))
+
+    if not nearby:
+        return found
+    nearby.sort(key=lambda item: item[0])
+    combined = " ".join(dict.fromkeys([nearby[0][1], found]))
+    return combined if parse_reset_time(combined) is not None else found
+
+
 # ---------------------------------------------------------------------------
 # Sidebar chats
 # ---------------------------------------------------------------------------
@@ -413,10 +504,13 @@ def _choose_limit_text(
 
 def list_sidebar_chats(window: auto.Control) -> list[str]:
     try:
+        sidebar = _sidebar_control(window)
+        if sidebar is not None:
+            _expand_collapsed_sections(sidebar)
         window_rect = get_window_rect(window)
         left_limit = window_rect[0] + 500
         found: list[tuple[int, str]] = []
-        for control in _walk(window, max_depth=60, max_nodes=10000):
+        for control in _walk(window, max_depth=60, max_nodes=12000):
             try:
                 if control.ControlType != auto.ControlType.ButtonControl:
                     continue
@@ -457,15 +551,29 @@ def _is_chat_button(control: auto.Control, name: str) -> bool:
         return False
     if low in ("new chat", "recents", "projects", "chat actions", "pin chat"):
         return False
+    # A section heading is a disclosure control.  Never treat its label as a
+    # chat, even when it sits inside a list named "Chats in ...".
+    if _has_expand_collapse(control):
+        return False
 
     parent = _nearest_list_item(control)
     if parent is not None:
         actions = _descendant_names(parent)
+        lowered = [action.lower() for action in actions]
         if any(
-            action.lower().startswith(("chat actions", "pin chat"))
-            for action in actions
+            action.startswith(("section actions", "section options"))
+            for action in lowered
+        ):
+            return False
+        if any(
+            action.startswith(("chat actions", "pin chat"))
+            for action in lowered
         ):
             return True
+        if any(action.startswith("more options for ") for action in lowered):
+            # A row whose only menu is "More options for <name>" is a section
+            # heading; chat rows also expose Chat actions or Pin chat.
+            return False
 
     # Chats inside an expanded project live under a list named "Chats in ...".
     current = control
@@ -532,15 +640,28 @@ def select_chat(window: auto.Control, chat_name: str) -> tuple[bool, str]:
     if not chat_name:
         return True, "Using the currently open chat"
 
+    sidebar = _sidebar_control(window)
+    if sidebar is not None:
+        _expand_collapsed_sections(sidebar)
+
     button = _find_chat_button(window, chat_name)
     if button is None:
         _scroll_sidebar(window, down=True, pages=8)
+        sidebar = _sidebar_control(window)
+        if sidebar is not None:
+            _expand_collapsed_sections(sidebar)
         button = _find_chat_button(window, chat_name)
     if button is None:
         _scroll_sidebar(window, down=False, pages=12)
+        sidebar = _sidebar_control(window)
+        if sidebar is not None:
+            _expand_collapsed_sections(sidebar)
         button = _find_chat_button(window, chat_name)
     if button is None:
         _scroll_sidebar(window, down=True, pages=8)
+        sidebar = _sidebar_control(window)
+        if sidebar is not None:
+            _expand_collapsed_sections(sidebar)
         button = _find_chat_button(window, chat_name)
     if button is None:
         return False, f"Chat {chat_name!r} was not found in the sidebar"
@@ -577,7 +698,7 @@ def _find_chat_button(window: auto.Control, name: str) -> auto.Control | None:
     contains: list[auto.Control] = []
     sidebar = _sidebar_control(window)
     source = sidebar if sidebar is not None else window
-    for control in _walk(source, max_depth=45, max_nodes=8000):
+    for control in _walk(source, max_depth=60, max_nodes=12000):
         try:
             if control.ControlType != auto.ControlType.ButtonControl:
                 continue

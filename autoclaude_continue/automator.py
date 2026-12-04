@@ -213,7 +213,7 @@ class Automator(threading.Thread):
                 self._send_continue(adapter, window, config)
                 return
 
-            result = self._scan_one(adapter)
+            result = self._scan_one(adapter, config)
             if result.snapshot is not None and result.snapshot.limit is not None:
                 self._handle_limit(adapter, result.snapshot.limit, config)
                 return
@@ -261,7 +261,7 @@ class Automator(threading.Thread):
         self._claude_open = claude_present
 
         if self._probe_pending and config.claude_dev_mode:
-            if config.app_target == "chatgpt":
+            if config.app_target in ("chatgpt", "terminal"):
                 self._probe_pending = False
             else:
                 claude = next(
@@ -524,7 +524,7 @@ class Automator(threading.Thread):
                 adapter = choices[0]
                 for candidate in choices:
                     try:
-                        if candidate.find_window() is not None:
+                        if candidate.find_window(config) is not None:
                             adapter = candidate
                             break
                     except Exception:
@@ -537,7 +537,7 @@ class Automator(threading.Thread):
         log.info(
             "Manual send requested via %s (chat=%r, attachments=%d)",
             adapter.display_name,
-            config.chat_name or "<open chat>",
+            self._chat_name(adapter, config) or "<open chat>",
             len(config.attachments),
         )
         self._event_log(f"Manual send requested via {adapter.display_name}")
@@ -568,10 +568,11 @@ class Automator(threading.Thread):
         *,
         manual: bool = False,
     ) -> None:
+        chat_name = self._chat_name(adapter, config)
         log.info(
             "Send attempt via %s (chat=%r, attachments=%d, manual=%s)",
             adapter.display_name,
-            config.chat_name or "<open chat>",
+            chat_name or "<open chat>",
             len(config.attachments),
             manual,
         )
@@ -634,8 +635,8 @@ class Automator(threading.Thread):
                 self._defer_while_processing(adapter, config)
                 return
 
-            if config.chat_name:
-                ok, message = adapter.select_chat(window, config.chat_name)
+            if chat_name:
+                ok, message = adapter.select_chat(window, chat_name)
                 if not ok:
                     self._send_failed(adapter, message, config)
                     return
@@ -657,6 +658,7 @@ class Automator(threading.Thread):
                 config.message,
                 attachments=config.attachments,
                 preserve_draft=config.preserve_drafts,
+                config=config,
             )
             if result.ok:
                 self._mark_answered(adapter, window)
@@ -666,8 +668,8 @@ class Automator(threading.Thread):
                 )
                 self._reset_retries[adapter.key] = 0
                 where = (
-                    f' in "{config.chat_name}"'
-                    if config.chat_name
+                    f' in "{chat_name}"'
+                    if chat_name
                     else " in the open chat"
                 )
                 self._event_log(f'Sent "{config.message}"{where} via {adapter.display_name}')
@@ -732,6 +734,14 @@ class Automator(threading.Thread):
             if focus_state is not None:
                 adapter.module.restore_focus(focus_state)
             release_modifiers()
+
+    @staticmethod
+    def _chat_name(adapter: AppAdapter, config: Config) -> str:
+        """Return the destination chat (or terminal tab) for this adapter."""
+
+        if adapter.key == "terminal":
+            return (config.terminal_tab or "").strip()
+        return (config.chat_name or "").strip()
 
     def _defer_while_processing(
         self,
@@ -888,12 +898,12 @@ class Automator(threading.Thread):
     def _scan_all(self, config: Config) -> list["_ScanResult"]:
         results: list[_ScanResult] = []
         for adapter in candidates_for(config):
-            results.append(self._scan_one(adapter))
+            results.append(self._scan_one(adapter, config))
         return results
 
-    def _scan_one(self, adapter: AppAdapter) -> "_ScanResult":
+    def _scan_one(self, adapter: AppAdapter, config: Config) -> "_ScanResult":
         try:
-            window = adapter.find_window()
+            window = adapter.find_window(config)
         except Exception:
             log.debug("Could not find %s", adapter.display_name, exc_info=True)
             return _ScanResult(adapter, None, None)
@@ -974,7 +984,7 @@ class Automator(threading.Thread):
         adapter: AppAdapter,
         config: Config,
     ) -> auto.Control | None:
-        window = adapter.find_window()
+        window = adapter.find_window(config)
         if window is not None:
             return window
 
@@ -993,7 +1003,7 @@ class Automator(threading.Thread):
         while time.monotonic() < deadline:
             if self._stop_event.wait(1.0):
                 return None
-            window = adapter.find_window()
+            window = adapter.find_window(config)
             if window is not None:
                 return window
         self._event_log(f"{adapter.display_name} did not open in time")
@@ -1039,7 +1049,7 @@ class Automator(threading.Thread):
         config = self.store.get()
         for adapter in candidates_for(config):
             try:
-                window = adapter.find_window()
+                window = adapter.find_window(config)
                 if window is None:
                     continue
                 if not adapter.has_tree(window):

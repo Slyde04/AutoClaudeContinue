@@ -276,6 +276,11 @@ class LimitDetectionTests(unittest.TestCase):
             looks_like_limit("You've reached your usage cap for GPT-5.")
         )
 
+    def test_chatgpt_paused_banner(self):
+        self.assertTrue(
+            looks_like_limit("Chat paused until usage resets tomorrow at 1:22 AM")
+        )
+
     def test_chatgpt_normal_text(self):
         self.assertFalse(
             looks_like_limit(

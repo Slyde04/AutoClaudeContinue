@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime
 
+from autoclaude_continue.chatgpt_uia import _with_reset_context
 from autoclaude_continue.claude_uia import TextNode, _choose_limit_text
 from autoclaude_continue.rate_limit import limit_info
 
@@ -53,6 +54,38 @@ class SidePopupDetectionTests(unittest.TestCase):
         text = _choose_limit_text(nodes, False, WINDOW, {})
 
         self.assertEqual(text, "Message limit reached.")
+
+
+class ChatGPTBannerTests(unittest.TestCase):
+    def test_reset_headline_is_joined_to_the_longer_limit_text(self):
+        explanation = (
+            "You've reached the limit for chats that include files or images. "
+            "Start a new text-only chat or upgrade to continue now."
+        )
+        reset = "Chat paused until usage resets tomorrow at 1:22 AM"
+        nodes = [
+            TextNode(reset, 465, 829, 909, 847),
+            TextNode(explanation, 465, 860, 1100, 890),
+        ]
+
+        text = _with_reset_context(explanation, nodes)
+
+        self.assertIn("Chat paused", text)
+        self.assertIn("files or images", text)
+        info = limit_info(text, datetime(2026, 11, 20, 12, 0))
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.reset_at, datetime(2026, 11, 21, 1, 22))
+        self.assertFalse(info.estimated)
+
+    def test_unrelated_text_does_not_add_a_reset_time(self):
+        explanation = "You've reached the limit for chats that include files."
+        nodes = [
+            TextNode("Resets at 9:00 AM", 500, 400, 700, 420),
+            TextNode(explanation, 500, 800, 900, 830),
+        ]
+
+        self.assertEqual(_with_reset_context(explanation, nodes), explanation)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Application adapters for Claude Desktop and the ChatGPT desktop app."""
+"""Application adapters for Claude, ChatGPT, and terminal agents."""
 
 from __future__ import annotations
 
@@ -9,15 +9,15 @@ from types import ModuleType
 
 import uiautomation as auto
 
-from . import chatgpt_uia, claude_uia
-from .config import Config
+from . import chatgpt_uia, claude_uia, terminal_uia
+from .config import APP_TARGETS, Config
 
 log = logging.getLogger(__name__)
 
-APP_TARGETS = ("claude", "chatgpt", "auto")
 _TARGET_LABELS = {
     "claude": "Claude",
     "chatgpt": "ChatGPT",
+    "terminal": "Terminal",
     "auto": "Automatic",
 }
 
@@ -27,9 +27,12 @@ class AppAdapter:
     key: str
     display_name: str
     module: ModuleType
-    aumid_field: str
+    aumid_field: str = ""
+    accepts_config: bool = False
 
-    def find_window(self) -> auto.Control | None:
+    def find_window(self, config: Config | None = None) -> auto.Control | None:
+        if self.accepts_config:
+            return self.module.find_window(config)
         return self.module.find_window()
 
     def has_tree(self, window: auto.Control) -> bool:
@@ -53,7 +56,16 @@ class AppAdapter:
         message: str,
         attachments: tuple[str, ...] = (),
         preserve_draft: bool = True,
+        config: Config | None = None,
     ):
+        if self.accepts_config:
+            return self.module.send_message(
+                window,
+                message,
+                attachments=attachments,
+                preserve_draft=preserve_draft,
+                config=config,
+            )
         return self.module.send_message(
             window,
             message,
@@ -65,6 +77,12 @@ class AppAdapter:
         return self.module.dismiss_modal(window, timeout=timeout)
 
     def launch(self, config: Config) -> bool:
+        if not self.aumid_field:
+            try:
+                return bool(self.module.launch(config))
+            except Exception:
+                log.exception("Could not launch %s", self.display_name)
+                return False
         aumid = getattr(config, self.aumid_field, "") or ""
         if not aumid:
             return False
@@ -82,6 +100,17 @@ class AppAdapter:
 
 CLAUDE = AppAdapter("claude", "Claude", claude_uia, "claude_aumid")
 CHATGPT = AppAdapter("chatgpt", "ChatGPT", chatgpt_uia, "chatgpt_aumid")
+TERMINAL = AppAdapter(
+    "terminal",
+    "Terminal",
+    terminal_uia,
+    "",
+    accepts_config=True,
+)
+
+# Automatic mode deliberately stays limited to Claude and ChatGPT.  Terminal
+# text often contains the word "limit", so watching it automatically would
+# produce false sends.
 ALL_ADAPTERS = (CLAUDE, CHATGPT)
 
 
@@ -89,6 +118,8 @@ def adapter_for(key: str) -> AppAdapter:
     key = (key or "claude").strip().lower()
     if key == "chatgpt":
         return CHATGPT
+    if key == "terminal":
+        return TERMINAL
     return CLAUDE
 
 
@@ -98,6 +129,8 @@ def candidates_for(config: Config) -> tuple[AppAdapter, ...]:
     target = (config.app_target or "claude").strip().lower()
     if target == "chatgpt":
         return (CHATGPT,)
+    if target == "terminal":
+        return (TERMINAL,)
     if target == "auto":
         return ALL_ADAPTERS
     return (CLAUDE,)

@@ -54,7 +54,7 @@ class FakeAdapter:
         self.sent = 0
         self.selections: list[str] = []
 
-    def find_window(self):
+    def find_window(self, config=None):
         return None
 
     def dismiss_modal(self, window, timeout=1.5) -> bool:
@@ -70,7 +70,14 @@ class FakeAdapter:
         self.selections.append(name)
         return True, f"Selected chat {name!r}"
 
-    def send_message(self, window, message, attachments=(), preserve_draft=True):
+    def send_message(
+        self,
+        window,
+        message,
+        attachments=(),
+        preserve_draft=True,
+        config=None,
+    ):
         self.sent += 1
         return self.result or SendResult(True, "sent")
 
