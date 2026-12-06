@@ -39,6 +39,30 @@ class SidePopupDetectionTests(unittest.TestCase):
 
         self.assertIsNone(_choose_limit_text(nodes, False, WINDOW, {}))
 
+    def test_composer_banner_split_across_spans_is_joined(self):
+        nodes = [
+            TextNode("You are out of free", 406, 731, 555, 750, in_overlay=True),
+            TextNode("messages", 554, 731, 628, 750),
+            TextNode(" until 6:10 PM", 627, 731, 728, 750, in_overlay=True),
+            TextNode("Upgrade", 994, 731, 1055, 750, in_overlay=True),
+            # Sidebar labels share the vertical band but must not be joined.
+            TextNode("AI Data Entry Workflow", 78, 683, 300, 707),
+            TextNode("TTK to Tauri migration", 114, 721, 300, 745),
+            TextNode("Custom fields and retry settings", 114, 751, 300, 775),
+        ]
+
+        text = _choose_limit_text(nodes, False, WINDOW, {})
+
+        self.assertIsNotNone(text)
+        assert text is not None
+        self.assertIn("out of free messages", text)
+        self.assertIn("6:10 PM", text)
+        info = limit_info(text, datetime(2026, 12, 5, 15, 0))
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.reset_at, datetime(2026, 12, 5, 18, 10))
+        self.assertFalse(info.estimated)
+
     def test_toast_container_text_is_trusted(self):
         nodes = [
             TextNode(

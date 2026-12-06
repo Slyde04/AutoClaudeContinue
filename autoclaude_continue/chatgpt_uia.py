@@ -142,6 +142,7 @@ _EXCLUDED_PREFIXES = (
 )
 _TOOLBAR_EXCLUDED = {
     "free offer",
+    "claim offer",
     "chat actions",
     "dismiss upgrade reminder",
     "share",
@@ -508,27 +509,44 @@ def list_sidebar_chats(window: auto.Control) -> list[str]:
         if sidebar is not None:
             _expand_collapsed_sections(sidebar)
         window_rect = get_window_rect(window)
+        # Walking the detected sidebar keeps main-pane action buttons out of
+        # the results, and it no longer drops chats near the top of the list.
+        # Older builds without a detectable sidebar fall back to the window
+        # bounds used before.
         left_limit = window_rect[0] + 500
-        found: list[tuple[int, str]] = []
-        for control in _walk(window, max_depth=60, max_nodes=12000):
-            try:
-                if control.ControlType != auto.ControlType.ButtonControl:
+        min_top = window_rect[1] + 300
+
+        def collect(source, bounded: bool) -> list[tuple[int, str]]:
+            rows: list[tuple[int, str]] = []
+            for control in _walk(source, max_depth=60, max_nodes=12000):
+                try:
+                    if control.ControlType != auto.ControlType.ButtonControl:
+                        continue
+                    name = (control.Name or "").strip()
+                    if not name:
+                        continue
+                    rect = _control_rect(control)
+                    if rect[2] - rect[0] < 120 or not (
+                        20 <= rect[3] - rect[1] <= 70
+                    ):
+                        continue
+                    if bounded:
+                        if rect[0] > left_limit:
+                            continue
+                        if rect[1] < min_top:
+                            continue
+                    if not _is_chat_button(control, name):
+                        continue
+                    rows.append((rect[1], name))
+                except Exception:
                     continue
-                name = (control.Name or "").strip()
-                if not name:
-                    continue
-                rect = _control_rect(control)
-                if rect[2] - rect[0] < 120 or not (20 <= rect[3] - rect[1] <= 70):
-                    continue
-                if rect[0] > left_limit:
-                    continue
-                if rect[1] < window_rect[1] + 300:
-                    continue
-                if not _is_chat_button(control, name):
-                    continue
-                found.append((rect[1], name))
-            except Exception:
-                continue
+            return rows
+
+        found = collect(sidebar if sidebar is not None else window, sidebar is None)
+        if not found and sidebar is not None:
+            # A detected sidebar may be the wrong group on some builds; fall
+            # back to the old window-wide scan before returning nothing.
+            found = collect(window, True)
     except Exception:
         log.debug("Could not list ChatGPT sidebar chats", exc_info=True)
         return []

@@ -161,6 +161,20 @@ _EXCLUDED_PREFIXES = (
     "new section in ",
 )
 
+# Claude 18.x exposes sidebar chats as list items instead of buttons.  Older
+# builds used buttons, so both shapes must stay supported.
+_CHAT_ROW_TYPES = (
+    auto.ControlType.ButtonControl,
+    auto.ControlType.ListItemControl,
+)
+_MAX_CHAT_ROW_HEIGHT = 64
+_DIRECT_LIMIT_PHRASES = (
+    "Usage limit",
+    "out of free messages",
+    "message limit",
+    "rate limit",
+)
+
 _STRONG_BANNER_RE = re.compile(
     r"out of free messages|out of messages|free messages return|"
     r"you hit your .{0,40}limit|"
@@ -553,6 +567,11 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
         modal_open = _control_exists(window, "Keep chatting with Claude Pro")
 
     limit_text = _choose_limit_text(text_nodes, modal_open, rect, button_rects)
+    if not limit_text:
+        # Claude 18.x exposes the compact limit banner only through the Retry
+        # button's accessible name, and GetChildren() can omit it entirely.
+        # A targeted UIA search still reaches it.
+        limit_text = _direct_limit_text(window)
     info = limit_info(limit_text, now) if limit_text else None
 
     return UiSnapshot(
@@ -649,6 +668,15 @@ def _choose_limit_text(
     if found:
         return found
 
+    # Claude 18.x renders the composer banner as three adjacent spans on one
+    # line ("You are out of free" / "messages" / "until 6:10 PM").  Join whole
+    # rows first: the generic proximity grouping below can drag in sidebar
+    # labels that share the same vertical band and then reject the oversized
+    # group.
+    row_text = _row_limit_text(nodes)
+    if row_text:
+        return row_text
+
     # Developer mode can show the limit as a compact side pop instead of a
     # modal. Its message is often split into several spans, so join nearby text
     # before trusting a single node.
@@ -698,6 +726,79 @@ def _choose_limit_text(
         if x0 <= nx <= x1 and y0 <= ny <= y1:
             nearby.append(node.name)
     return _best_limit_text(nearby)
+
+
+def _row_limit_text(nodes: list[TextNode]) -> str | None:
+    """Join split text that shares one visual row.
+
+    Banners are frequently exposed as several sibling text spans.  Only join
+    spans that sit on the same text baseline and are horizontally close, which
+    keeps unrelated labels from the sidebar out of the message.  A headline
+    that continues on the next line (for example ``You've hit your limit for``
+    / ``Claude messages.``) is extended with the following row when that row
+    sits directly below and overlaps horizontally.
+    """
+
+    rows: dict[int, list[TextNode]] = {}
+    for node in nodes:
+        if node.in_status_bar or not node.name:
+            continue
+        if node.width <= 0 or node.height <= 0:
+            continue
+        center_y = (node.top + node.bottom) // 2
+        rows.setdefault(center_y // 6, []).append(node)
+
+    ordered = [rows[key] for key in sorted(rows)]
+
+    def line_clusters(row: list[TextNode]) -> list[list[TextNode]]:
+        row = sorted(row, key=lambda item: item.left)
+        clusters: list[list[TextNode]] = []
+        current: list[TextNode] = [row[0]]
+        for node in row[1:]:
+            if node.left - current[-1].right <= 48:
+                current.append(node)
+            else:
+                clusters.append(current)
+                current = [node]
+        clusters.append(current)
+        return clusters
+
+    def join(cluster: list[TextNode]) -> str:
+        text = " ".join(
+            re.sub(r"\s+", " ", item.name).strip() for item in cluster
+        )
+        return re.sub(r"\s+", " ", text).strip()
+
+    best: str | None = None
+    for index, row in enumerate(ordered):
+        for cluster in line_clusters(row):
+            if len(cluster) < 1:
+                continue
+            joined = join(cluster)
+            if not looks_like_limit(joined):
+                continue
+            if not _STRONG_BANNER_RE.search(joined):
+                continue
+
+            # A wrapped headline can lose its reset time; append the following
+            # row when it is directly beneath and horizontally overlaps.
+            if index + 1 < len(ordered) and parse_reset_time(joined) is None:
+                bottom = max(item.bottom for item in cluster)
+                x0 = min(item.left for item in cluster)
+                x1 = max(item.right for item in cluster)
+                next_row = ordered[index + 1]
+                next_top = min(item.top for item in next_row)
+                if next_top - bottom <= 14:
+                    for next_cluster in line_clusters(next_row):
+                        nx0 = min(item.left for item in next_cluster)
+                        nx1 = max(item.right for item in next_cluster)
+                        if nx0 <= x1 + 48 and nx1 >= x0 - 48:
+                            joined = join(cluster + next_cluster)
+                            break
+
+            if best is None or len(joined) > len(best):
+                best = joined
+    return best
 
 
 def _grouped_limit_text(
@@ -798,6 +899,80 @@ def _best_limit_text(texts: list[str]) -> str | None:
     return None
 
 
+def _direct_limit_text(window: auto.Control) -> str | None:
+    """Find Claude's limit banner through targeted UIA searches.
+
+    Claude 18.x often omits the banner from a ``GetChildren()`` walk, but its
+    Retry button keeps the full message in its accessible name, for example
+    ``Retry: Usage limit reached. Resets at 6:30 AM.``.
+    """
+
+    for phrase in _DIRECT_LIMIT_PHRASES:
+        for control_type in (
+            auto.ControlType.ButtonControl,
+            auto.ControlType.TextControl,
+        ):
+            try:
+                if control_type == auto.ControlType.ButtonControl:
+                    control = window.ButtonControl(SubName=phrase, searchDepth=50)
+                else:
+                    control = window.TextControl(SubName=phrase, searchDepth=50)
+                if not control.Exists(0.15):
+                    continue
+                text = re.sub(r"\s+", " ", control.Name or "").strip()
+                if not text or not looks_like_limit(text):
+                    continue
+                if (
+                    control_type == auto.ControlType.TextControl
+                    and not _STRONG_BANNER_RE.search(text)
+                ):
+                    continue
+                return text
+            except Exception:
+                continue
+
+    # The compact composer banner is split into sibling spans, so no single
+    # control contains the full phrase.  Join the spans through their parent.
+    for phrase in ("out of free", "free messages"):
+        try:
+            control = window.TextControl(SubName=phrase, searchDepth=50)
+            if not control.Exists(0.15):
+                continue
+            parent = control.GetParentControl()
+            if parent is None:
+                continue
+            parts: list[str] = []
+            for child in parent.GetChildren():
+                if child.ControlType not in (
+                    auto.ControlType.TextControl,
+                    auto.ControlType.HyperlinkControl,
+                ):
+                    continue
+                part = re.sub(r"\s+", " ", child.Name or "").strip()
+                if part:
+                    parts.append(part)
+            text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+            if (
+                text
+                and looks_like_limit(text)
+                and _STRONG_BANNER_RE.search(text)
+            ):
+                return text
+        except Exception:
+            continue
+
+    # Some builds expose only the reset phrase on the Retry button.
+    try:
+        control = window.ButtonControl(SubName="Resets at", searchDepth=50)
+        if control.Exists(0.15):
+            text = re.sub(r"\s+", " ", control.Name or "").strip()
+            if "limit" in text.lower() and looks_like_limit(text):
+                return text
+    except Exception:
+        pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Modal handling
 # ---------------------------------------------------------------------------
@@ -870,13 +1045,15 @@ def list_sidebar_chats(window: auto.Control) -> list[str]:
     found: list[tuple[int, str]] = []
     for control in _walk(sidebar, max_depth=40, max_nodes=6000):
         try:
-            if control.ControlType != auto.ControlType.ButtonControl:
+            if control.ControlType not in _CHAT_ROW_TYPES:
                 continue
-            name = _chat_button_title(control)
+            name = _chat_row_title(control)
             if not name or not _is_chat_button(control, name):
                 continue
             rect = _control_rect(control)
-            if rect[2] - rect[0] < 80 or rect[3] - rect[1] < 20:
+            if rect[2] - rect[0] < 80 or not (
+                20 <= rect[3] - rect[1] <= _MAX_CHAT_ROW_HEIGHT
+            ):
                 continue
             found.append((rect[1], name))
         except Exception:
@@ -923,11 +1100,22 @@ def _is_chat_button(control: auto.Control, name: str) -> bool:
         return False
     if any(low.startswith(prefix) for prefix in _EXCLUDED_PREFIXES):
         return False
+    rect = _control_rect(control)
+    if rect[3] - rect[1] > _MAX_CHAT_ROW_HEIGHT:
+        # A section container can also carry df-drag-shiftable; it spans many
+        # rows, while a real chat row is one line tall.
+        return False
+    own_class = (control.ClassName or "").lower()
+    if any(
+        token in own_class
+        for token in ("df-heading-btn", "_lvj0sd", "group/labelrow", "wincaptionbutton")
+    ):
+        return False
     # Section headings are disclosure buttons: expanding/collapsing them must
     # never be mistaken for opening a chat with the same label.
     if _has_expand_collapse(control):
         return False
-    classes: list[str] = []
+    classes: list[str] = [own_class]
     current = control
     for _ in range(16):
         try:
@@ -941,6 +1129,21 @@ def _is_chat_button(control: auto.Control, name: str) -> bool:
     if "df-drag-shiftable" not in joined:
         return False
     return True
+
+
+def _chat_row_title(control: auto.Control) -> str:
+    """Return a chat row's title.
+
+    Claude 18.x list-item rows expose the clean title on the row itself; older
+    button rows append live status text, so those still use the first text
+    descendant.
+    """
+
+    if control.ControlType == auto.ControlType.ListItemControl:
+        name = re.sub(r"\s+", " ", control.Name or "").strip()
+        if name:
+            return name
+    return _chat_button_title(control)
 
 
 # ---------------------------------------------------------------------------
@@ -972,36 +1175,77 @@ def _same_chat(left: str, right: str) -> bool:
     return bool(a and b) and (a == b or a.startswith(b) or b.startswith(a))
 
 
+def _find_chat_row_direct(
+    window: auto.Control, name: str
+) -> auto.Control | None:
+    """Find a sidebar chat with targeted UIA searches.
+
+    Claude's Chromium tree can be sparse for ``GetChildren()`` while direct UIA
+    searches still reach every row.  List items are the 18.x shape; buttons are
+    kept for older builds.  Exact names are tried before substrings because the
+    header title and row actions also contain the chat name.
+    """
+
+    wanted = re.sub(r"\s+", " ", name).strip()
+    if not wanted:
+        return None
+    factories = []
+    for attribute in ("ListItemControl", "ButtonControl"):
+        factory = getattr(window, attribute, None)
+        if callable(factory):
+            factories.append(factory)
+    for factory in factories:
+        for matcher in ("Name", "SubName"):
+            for index in range(4):
+                try:
+                    control = factory(
+                        **{matcher: wanted, "searchDepth": 50, "foundIndex": index}
+                    )
+                    if not control.Exists(0.12):
+                        break
+                    title = _chat_row_title(control)
+                    if title and _is_chat_button(control, title):
+                        return control
+                except Exception:
+                    break
+    return None
+
+
 def _find_chat_button(window: auto.Control, name: str) -> auto.Control | None:
     wanted = re.sub(r"\s+", " ", name).strip().lower()
     if not wanted:
         return None
-    buttons: list[auto.Control] = []
+
+    direct = _find_chat_row_direct(window, name)
+    if direct is not None:
+        return direct
+
+    rows: list[auto.Control] = []
     sidebar = _largest_sidebar(window)
     source = sidebar if sidebar is not None else window
     for control in _walk(source, max_depth=45, max_nodes=8000):
         try:
-            if control.ControlType != auto.ControlType.ButtonControl:
+            if control.ControlType not in _CHAT_ROW_TYPES:
                 continue
-            value = _chat_button_title(control)
+            value = _chat_row_title(control)
             if not value or not _is_chat_button(control, value):
                 continue
-            buttons.append(control)
+            rows.append(control)
         except Exception:
             continue
 
     def normalized(control: auto.Control) -> str:
-        return re.sub(r"\s+", " ", _chat_button_title(control)).strip().lower()
+        return re.sub(r"\s+", " ", _chat_row_title(control)).strip().lower()
 
-    exact = [b for b in buttons if normalized(b) == wanted]
+    exact = [b for b in rows if normalized(b) == wanted]
     if exact:
         return exact[0]
-    starts = [b for b in buttons if normalized(b).startswith(wanted)]
+    starts = [b for b in rows if normalized(b).startswith(wanted)]
     if starts:
-        return min(starts, key=lambda b: len(_chat_button_title(b)))
-    contains = [b for b in buttons if wanted in normalized(b)]
+        return min(starts, key=lambda b: len(_chat_row_title(b)))
+    contains = [b for b in rows if wanted in normalized(b)]
     if contains:
-        return min(contains, key=lambda b: len(_chat_button_title(b)))
+        return min(contains, key=lambda b: len(_chat_row_title(b)))
     return None
 
 
@@ -1037,6 +1281,54 @@ def _has_expand_collapse(control: auto.Control) -> bool:
         return False
 
 
+def _has_visible_label(control: auto.Control) -> bool:
+    """True when the control contains a non-empty text label."""
+
+    for node in _walk(control, max_depth=2, max_nodes=12):
+        try:
+            if node is control:
+                continue
+            if node.ControlType != auto.ControlType.TextControl:
+                continue
+            if (node.Name or "").strip():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _is_section_header(control: auto.Control) -> bool:
+    """True for a collapsible sidebar section heading.
+
+    Row overflow buttons ("More options for ..."), chat disclosure buttons
+    ("Toggle sessions for ...") and filter menus also expose the
+    ExpandCollapse pattern, but expanding them opens a menu or session list
+    that hides the sidebar from UI Automation.  Section headings are the only
+    disclosure controls that carry their own visible text label.
+    """
+
+    name = re.sub(r"\s+", " ", control.Name or "").strip()
+    low = name.lower()
+    if not name:
+        return False
+    if any(low.startswith(prefix) for prefix in _EXCLUDED_PREFIXES):
+        return False
+    own_class = (control.ClassName or "").strip().lower()
+    if "cds-reset" in own_class or "shell-button" in own_class:
+        return False
+    # Claude and ChatGPT mark section headings structurally even when the
+    # label is exposed only through the control name.
+    if "_lvj0sd" in own_class or "section-toggle" in own_class:
+        return True
+    if _has_visible_label(control):
+        return True
+    try:
+        parent = control.GetParentControl()
+    except Exception:
+        parent = None
+    return parent is not None and "group/labelrow" in (parent.ClassName or "").lower()
+
+
 def _expand_collapsed_sections(root: auto.Control, limit: int = 12) -> int:
     """Expand collapsed sidebar sections so their chats enter the UIA tree.
 
@@ -1059,6 +1351,8 @@ def _expand_collapsed_sections(root: auto.Control, limit: int = 12) -> int:
             if pattern is None:
                 continue
             if pattern.ExpandCollapseState != auto.ExpandCollapseState.Collapsed:
+                continue
+            if not _is_section_header(control):
                 continue
             pattern.Expand()
             expanded += 1
@@ -1134,6 +1428,36 @@ def _locate_chat(
     return None
 
 
+def _chat_click_target(control: auto.Control) -> auto.Control:
+    """Return the link inside a chat row when the row exposes one."""
+
+    try:
+        for node in _walk(control, max_depth=4, max_nodes=40):
+            if node is control:
+                continue
+            if node.ControlType != auto.ControlType.HyperlinkControl:
+                continue
+            if (node.Name or "").strip():
+                return node
+    except Exception:
+        pass
+    return control
+
+
+def _within_rect(
+    control: auto.Control, rect: tuple[int, int, int, int]
+) -> bool:
+    r = _control_rect(control)
+    return (
+        r[2] > r[0]
+        and r[3] > r[1]
+        and r[0] >= rect[0] - 2
+        and r[2] <= rect[2] + 2
+        and r[1] >= rect[1] - 2
+        and r[3] <= rect[3] + 2
+    )
+
+
 def select_chat(window: auto.Control, chat_name: str) -> tuple[bool, str]:
     """Open a chat by clicking it in Claude's sidebar.
 
@@ -1145,6 +1469,9 @@ def select_chat(window: auto.Control, chat_name: str) -> tuple[bool, str]:
     chat_name = (chat_name or "").strip()
     if not chat_name:
         return True, "Using the currently open chat"
+
+    if _same_chat(_document_title(window), chat_name):
+        return True, f"Chat {chat_name!r} is already open"
 
     sidebar = _largest_sidebar(window)
     if sidebar is not None:
@@ -1165,10 +1492,26 @@ def select_chat(window: auto.Control, chat_name: str) -> tuple[bool, str]:
     if button is None:
         return False, f"Chat {chat_name!r} was not found in Claude's sidebar"
 
-    matched = _chat_button_title(button)
+    matched = _chat_row_title(button)
+    sidebar_rect = _sidebar_rect(window)
+    target = _chat_click_target(button)
+    if sidebar_rect is not None and not _within_rect(target, sidebar_rect):
+        # A row can be present in the tree while scrolled below the sidebar.
+        # Clicking its stored coordinates would then land outside the app.
+        try:
+            pattern = button.GetPattern(auto.PatternId.ScrollItemPattern)
+            if pattern is not None:
+                pattern.ScrollIntoView()
+                time.sleep(0.25)
+                button = _find_chat_button(window, chat_name) or button
+                matched = _chat_row_title(button)
+                target = _chat_click_target(button)
+        except Exception:
+            pass
+
     clicked = False
     for attempt in range(2):
-        clicked = _invoke_or_click(button)
+        clicked = _invoke_or_click(target)
         if clicked:
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
@@ -1184,7 +1527,8 @@ def select_chat(window: auto.Control, chat_name: str) -> tuple[bool, str]:
             button = _locate_chat(window, chat_name)
             if button is None:
                 break
-            matched = _chat_button_title(button)
+            matched = _chat_row_title(button)
+            target = _chat_click_target(button)
 
     if not clicked:
         return False, f"Could not open chat {matched!r}"
