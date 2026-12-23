@@ -2,6 +2,63 @@
 
 Workspace: `D:\Development\WorkFlows\AutoClaudeContinue`
 
+## 2026-12-24 refresh (v1.5.0 re-release)
+
+Shipped on top of v1.5.0 (version stays 1.5.0; tag and GitHub release assets
+were refreshed):
+
+- **Claude window discovery fixed.** Claude now titles its window
+  `<open chat> — Claude`, so `find_window()` in `autoclaude_continue/claude_uia.py`
+  now matches `Claude` anywhere in the window title instead of requiring it as
+  a prefix. Regression test `test_chat_titled_window_is_the_app` added in
+  `tests/test_window_discovery.py`. Live `python -m autoclaude_continue
+  --diagnose claude` found the window, parsed the reset time, and listed 24
+  sidebar chats.
+- **Desktop UI revamp** (`desktop/index.html`, `desktop/styles.css`, plus
+  bundled `desktop/assets/SpaceGrotesk-latin.woff2` and
+  `desktop/assets/SpaceGrotesk-OFL.txt`):
+  - "Aurora glass" dark theme and "Porcelain" light theme with an
+    indigo/violet accent, ambient orbs, glass sidebar/cards, brand badge, and a
+    glowing status/countdown hero.
+  - Body copy stays OpenDyslexic3; headings, labels, timers, and numerics use
+    locally bundled Space Grotesk (weight 500–700, no network requests).
+  - Uiverse-inspired controls: segmented target/scale switchers, squishy
+    switches, glass primary button with light sweep, pill selects/inputs,
+    attachment rows, activity timeline, settings cards, creator/links/license
+    panels, dialog, and toast.
+  - All existing IDs, `data-*` attributes, classes, and `app.js` behavior were
+    preserved; no `app.js` changes were needed. Status color utilities were
+    moved after component styles so `text-green`/`text-orange`/`text-blue`
+    also apply to `.muted-note`, `.page-note`, and `#status-state`.
+  - Responsive: settings rows stack at ≤1000px; verified 940×600, 1080×742,
+    and 1920×1080 in both themes with zero horizontal overflow via
+    agent-browser. `prefers-reduced-motion`, focus-visible outlines, and the
+    existing interface scale behavior are kept.
+  - README updated to describe the two bundled typefaces.
+- **Verification**: 176 unit tests pass (`python -m unittest discover -s
+  tests`). Browser preview tested navigation, theme, target/terminal card,
+  switches, scale, presets, attachments add/remove/empty, activity, and the
+  license dialog with no console errors.
+- **Build (2026-12-24 04:46)**: `build.ps1` succeeded; installer
+  `AutoClaudeContinue_1.5.0_x64-setup.exe` (33,717,789 bytes), portable
+  `dist\AutoClaudeContinue-1.5.0-portable.zip` (34,466,736 bytes), sidecar
+  `acc-backend.exe` (31,293,807 bytes). Both shell and sidecar report
+  FileVersion/ProductVersion 1.5.0.
+- **Packaged smoke test** (temporary APPDATA, detection off, live config
+  untouched): the portable exe opened the new Home UI with the bundled fonts in
+  WebView2; Settings listed 24 live Claude chats; selecting Terminal showed the
+  Terminal card and hid the Chat row; switching back saved ("Saved just now" in
+  green); light theme toggled and persisted to the temporary config; and
+  `acc-backend.exe` exited within 5 seconds after the shell was stopped.
+- **Release**: `main` and tag `v1.5.0` moved to the refresh commit; the
+  existing GitHub release v1.5.0 (Latest) assets were rebuilt and replaced:
+  `AutoClaudeContinue_1.5.0_x64-setup.exe`,
+  `AutoClaudeContinue-1.5.0-windows-x64.zip`, and
+  `AutoClaudeContinue-1.5.0-source.zip`. Tag-triggered workflow 421831936 was
+  disabled during the tag force-push and re-enabled afterward.
+- The live app was stopped for the rebuild and relaunched from the new portable
+  folder with the real `%APPDATA%\AutoClaudeContinue\config.json` unchanged.
+
 ## Goal
 
 Ship **v1.5.0** with:

@@ -42,9 +42,10 @@ the packaged app uses the Tauri interface.
 Open the target app once and focus it. Windows only exposes its accessibility
 tree after the first focus. Then start AutoClaudeContinue.
 
-The interface uses the bundled **OpenDyslexic3** typeface. It is registered
-privately for the app process, so Windows and other applications are not
-changed.
+The interface uses two bundled typefaces: **OpenDyslexic3** for body text and
+**Space Grotesk** for headings, labels, and timers. Both load from the app's
+own files and are registered privately for the app process, so Windows and
+other applications are not changed.
 
 1. On **Home**:
    - Choose **Claude**, **ChatGPT**, **Terminal**, or **Automatic**.
@@ -283,7 +284,7 @@ desktop/
   index.html                web UI markup
   styles.css                themes, layout, switches, scaling
   app.js                    API client, state rendering, Tauri bindings
-  assets/                   logo, link icons, OpenDyslexic fonts
+  assets/                   logo, link icons, OpenDyslexic + Space Grotesk fonts
 version_info.txt            Windows file/version metadata
 LICENSE.txt                 End User License Agreement
 autoclaude_continue/

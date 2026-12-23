@@ -51,6 +51,11 @@ class ClaudeWindowDiscoveryTests(unittest.TestCase):
         found = _discover(claude_uia, [opera, claude], allowed_hwnd=111)
         self.assertIs(found, claude)
 
+    def test_chat_titled_window_is_the_app(self):
+        claude = FakeWindow("Mining website redesign — Claude", 111)
+        found = _discover(claude_uia, [claude], allowed_hwnd=111)
+        self.assertIs(found, claude)
+
     def test_no_real_app_returns_none(self):
         opera = FakeWindow(
             "Claude Just Got a HUGE Upgrade! - YouTube - Opera", 222, width=1400

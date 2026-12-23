@@ -269,8 +269,10 @@ def find_window() -> auto.Control | None:
             try:
                 if (window.ClassName or "") != WINDOW_CLASS:
                     continue
-                title = (window.Name or "").strip().lower()
-                if not title.startswith("claude"):
+                # Claude 1.5 titles the window with the open chat, e.g.
+                # "Mining website redesign — Claude", so match anywhere in the
+                # title rather than only at the start.
+                if WINDOW_TITLE.lower() not in (window.Name or "").lower():
                     continue
                 hwnd = int(window.NativeWindowHandle or 0)
                 if not hwnd or not _user32.IsWindow(hwnd):
