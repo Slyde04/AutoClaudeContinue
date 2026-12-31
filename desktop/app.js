@@ -1,4 +1,4 @@
-/* global window, document, EventSource, fetch, URLSearchParams, setTimeout, clearTimeout, setInterval */
+/* global window, document, fetch, URL, TextDecoder, AbortController, Blob, setTimeout, clearTimeout */
 
 (() => {
   "use strict";
@@ -9,31 +9,144 @@
   const STATE_LABELS = {
     starting: "Starting",
     disabled: "Detection paused",
-    waiting: "Waiting for reset",
-    sending: "Sending now",
-    sent: "Message sent",
+    waiting: "Waiting",
+    sending: "Sending",
+    sent: "Submitted",
+    submitted_unconfirmed: "Submitted",
     idle: "Monitoring",
     not_found: "App not found",
     not_ready: "Not readable",
     error: "Needs attention",
-    deferred: "Waiting for you",
+    deferred: "Waiting",
     stopped: "Stopped",
+    paused: "Paused",
+    possible_limit: "Possible limit",
+    needs_review: "Needs review",
+    unverified: "Unverified",
+    ready: "Ready",
+    responding: "Agent responding",
+    waiting_for_response: "Agent responding",
+    complete: "Complete",
+    cancelled: "Cancelled",
   };
 
   const STATE_TERMINAL = new Set([
     "sent",
+    "submitted_unconfirmed",
     "error",
     "not_found",
+    "not_ready",
     "deferred",
     "waiting",
     "stopped",
     "idle",
+    "paused",
+    "possible_limit",
+    "needs_review",
+    "unverified",
+    "ready",
+    "complete",
+    "cancelled",
   ]);
+
+  const TASK_STATUS_LABELS = {
+    draft: "Draft",
+    queued: "Queued",
+    waiting_for_limit: "Waiting",
+    ready: "Ready",
+    sending: "Sending",
+    submitted_unconfirmed: "Submitted",
+    submitted_confirmed: "Submitted",
+    waiting_for_response: "Agent responding",
+    response_complete: "Complete",
+    response_completed: "Complete",
+    needs_user_review: "Needs review",
+    paused: "Paused",
+    cancelled: "Cancelled",
+    failed: "Needs review",
+  };
+
+  const TASK_STATUS_CLASS = {
+    draft: "is-active",
+    queued: "is-active",
+    waiting_for_limit: "is-waiting",
+    ready: "is-active",
+    sending: "is-sending",
+    submitted_unconfirmed: "is-active",
+    submitted_confirmed: "is-active",
+    waiting_for_response: "is-sending",
+    response_complete: "is-complete",
+    response_completed: "is-complete",
+    needs_user_review: "is-review",
+    paused: "is-paused",
+    cancelled: "is-review",
+    failed: "is-review",
+  };
+
+  const STATUS_CHECK_LABELS = {
+    ready: "Ready",
+    limit: "Limit active",
+    possible_limit: "Possible limit",
+    responding: "Responding",
+    unverified: "Unverified",
+    not_ready: "Not readable",
+    not_found: "Not found",
+  };
+
+  const QUEUE_STATUS_LABELS = {
+    draft: "Draft",
+    queued: "Queued",
+    waiting_limit: "Waiting for limit",
+    waiting_response: "Agent responding",
+    ready: "Ready",
+    sending: "Sending",
+    completed: "Completed",
+    paused: "Paused",
+    cancelled: "Cancelled",
+    needs_review: "Needs review",
+    failed: "Needs review",
+  };
+
+  const QUEUE_STATUS_CLASS = {
+    draft: "is-active",
+    queued: "is-active",
+    waiting_limit: "is-waiting",
+    waiting_response: "is-sending",
+    ready: "is-active",
+    sending: "is-sending",
+    completed: "is-complete",
+    paused: "is-paused",
+    cancelled: "is-review",
+    needs_review: "is-review",
+    failed: "is-review",
+  };
+
+  const QUEUE_ACTIVE_STATUSES = new Set([
+    "queued",
+    "waiting_limit",
+    "waiting_response",
+    "ready",
+    "sending",
+  ]);
+  const QUEUE_SENDABLE_STATUSES = new Set([
+    "queued",
+    "waiting_limit",
+    "ready",
+  ]);
+
+  const EMPTY_QUEUE = {
+    jobs: [],
+    count: 0,
+    awaiting_advance: false,
+    advance_gate_job_id: null,
+    order_policy: "sequential",
+    circuits: {},
+  };
 
   const PAGE_META = {
     home: [
       "Home",
-      "Watch for a rate limit, wait it out, then send your message.",
+      "Check window status, wait out limits, then send your message.",
     ],
     settings: ["Settings", "Everything the app does, and when it does it."],
     misc: ["Misc", "About the app, its creator, and the license."],
@@ -50,14 +163,16 @@
   const ui = {
     apiBase: "",
     token: "",
-    version: "1.5.0",
+    version: "1.6.0",
     config: null,
     state: null,
     activity: [],
     chats: [],
     chatAppLabel: "",
     page: "home",
-    events: null,
+    eventAbort: null,
+    eventReconnectTimer: null,
+    eventRetryMs: 1000,
     bootstrapDone: false,
     sendPending: false,
     sendTimer: null,
@@ -65,12 +180,40 @@
     settingsTimer: null,
     toastTimer: null,
     chatsTimer: null,
+    countdownTimer: null,
     startupSynced: false,
     lastAttachments: "",
     lastPresets: "",
     lastChats: "",
+    lastRunStateKey: "",
+    lastStatusKey: "",
     lastMessageSaved: 0,
+    runState: { active_task_id: null, tasks: [] },
+    queue: EMPTY_QUEUE,
+    queuePlan: null,
+    lastQueueKey: "",
+    lastQueuePlanKey: "",
+    queueFormOpen: false,
+    queueEditAttachments: [],
+    queueDragJobId: "",
+    permission: null,
+    permissionTargets: [],
+    lastPermissionObservedKey: "",
+    lastPermissionRulesKey: "",
+    lastPermissionHistoryKey: "",
+    attachmentMetadata: [],
+    providerCapabilities: {},
+    statusResults: [],
+    chatsVerified: null,
+    identityNotice: "",
+    update: null,
+    updateBusy: false,
+    updateChecking: false,
+    updateInstalling: false,
   };
+
+  const thumbCache = new Map();
+  const thumbPending = new Map();
 
   const $ = (id) => document.getElementById(id);
 
@@ -96,6 +239,378 @@
   }
 
   /* -------------------------------------------------------------------------
+     Markdown composer (safe DOM rendering, never injects HTML)
+  ------------------------------------------------------------------------- */
+
+  const MARKDOWN_SAFE_URL = /^https?:\/\//i;
+  const MARKDOWN_INLINE_RE =
+    /`([^`\n]+)`|\*\*(?=\S)([\s\S]*?\S)\*\*|__(?=\S)([\s\S]*?\S)__|~~(?=\S)([\s\S]*?\S)~~|\*(?=\S)([^*\n]*?\S)\*|_(?=\S)([^_\n]*?\S)_|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+  const MARKDOWN_PREVIEW_LIMIT = 20000;
+  const MARKDOWN_LIST_PATTERNS = {
+    heading: /^#{1,4}\s+/,
+    bullet: /^\s*[-*+]\s+/,
+    numbered: /^\s*\d+[.)]\s+/,
+    quote: /^>\s?/,
+  };
+
+  function appendInlineMarkdown(parent, text) {
+    const source = String(text || "");
+    const pattern = new RegExp(MARKDOWN_INLINE_RE.source, "g");
+    let lastIndex = 0;
+    let match;
+    while ((match = pattern.exec(source)) !== null) {
+      if (match.index > lastIndex) {
+        parent.appendChild(
+          document.createTextNode(source.slice(lastIndex, match.index)),
+        );
+      }
+      const [
+        full,
+        code,
+        boldStar,
+        boldUnderscore,
+        strike,
+        italicStar,
+        italicUnderscore,
+        linkLabel,
+        linkUrl,
+      ] = match;
+      if (code !== undefined) {
+        const node = document.createElement("code");
+        node.textContent = code;
+        parent.appendChild(node);
+      } else if (boldStar !== undefined || boldUnderscore !== undefined) {
+        const node = document.createElement("strong");
+        appendInlineMarkdown(
+          node,
+          boldStar !== undefined ? boldStar : boldUnderscore,
+        );
+        parent.appendChild(node);
+      } else if (strike !== undefined) {
+        const node = document.createElement("del");
+        appendInlineMarkdown(node, strike);
+        parent.appendChild(node);
+      } else if (italicStar !== undefined || italicUnderscore !== undefined) {
+        const node = document.createElement("em");
+        appendInlineMarkdown(
+          node,
+          italicStar !== undefined ? italicStar : italicUnderscore,
+        );
+        parent.appendChild(node);
+      } else if (linkLabel !== undefined) {
+        if (MARKDOWN_SAFE_URL.test(linkUrl)) {
+          const link = document.createElement("a");
+          link.className = "md-link";
+          link.textContent = linkLabel;
+          link.title = linkUrl;
+          parent.appendChild(link);
+        } else {
+          parent.appendChild(document.createTextNode(full));
+        }
+      }
+      lastIndex = match.index + full.length;
+      if (!full.length) pattern.lastIndex += 1;
+    }
+    if (lastIndex < source.length) {
+      parent.appendChild(document.createTextNode(source.slice(lastIndex)));
+    }
+  }
+
+  function markdownLineStartsBlock(line) {
+    return (
+      /^\s*```/.test(line) ||
+      /^#{1,4}\s+/.test(line) ||
+      /^\s*>\s?/.test(line) ||
+      /^\s*[-*+]\s+/.test(line) ||
+      /^\s*\d+[.)]\s+/.test(line) ||
+      /^\s*([-*_])(\s*\1){2,}\s*$/.test(line)
+    );
+  }
+
+  function renderMarkdownInto(container, source) {
+    container.textContent = "";
+    const lines = String(source || "")
+      .replace(/\r\n?/g, "\n")
+      .split("\n");
+    let index = 0;
+    const appendParagraph = (paragraphLines) => {
+      const paragraph = document.createElement("p");
+      paragraphLines.forEach((line, lineIndex) => {
+        if (lineIndex) paragraph.appendChild(document.createElement("br"));
+        appendInlineMarkdown(paragraph, line);
+      });
+      container.appendChild(paragraph);
+    };
+    while (index < lines.length) {
+      const line = lines[index];
+      if (!line.trim()) {
+        index += 1;
+        continue;
+      }
+      if (/^\s*```/.test(line)) {
+        const codeLines = [];
+        index += 1;
+        while (index < lines.length && !/^\s*```/.test(lines[index])) {
+          codeLines.push(lines[index]);
+          index += 1;
+        }
+        if (index < lines.length) index += 1;
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.appendChild(code);
+        container.appendChild(pre);
+        continue;
+      }
+      const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+      if (heading) {
+        const node = document.createElement(`h${heading[1].length}`);
+        appendInlineMarkdown(node, heading[2].trim());
+        container.appendChild(node);
+        index += 1;
+        continue;
+      }
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+        container.appendChild(document.createElement("hr"));
+        index += 1;
+        continue;
+      }
+      if (/^\s*>\s?/.test(line)) {
+        const quote = document.createElement("blockquote");
+        let first = true;
+        while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
+          if (!first) quote.appendChild(document.createElement("br"));
+          first = false;
+          appendInlineMarkdown(quote, lines[index].replace(/^\s*>\s?/, ""));
+          index += 1;
+        }
+        container.appendChild(quote);
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const list = document.createElement("ul");
+        while (index < lines.length && /^\s*[-*+]\s+/.test(lines[index])) {
+          const item = document.createElement("li");
+          appendInlineMarkdown(
+            item,
+            lines[index].replace(/^\s*[-*+]\s+/, ""),
+          );
+          list.appendChild(item);
+          index += 1;
+        }
+        container.appendChild(list);
+        continue;
+      }
+      if (/^\s*\d+[.)]\s+/.test(line)) {
+        const list = document.createElement("ol");
+        while (index < lines.length && /^\s*\d+[.)]\s+/.test(lines[index])) {
+          const item = document.createElement("li");
+          appendInlineMarkdown(
+            item,
+            lines[index].replace(/^\s*\d+[.)]\s+/, ""),
+          );
+          list.appendChild(item);
+          index += 1;
+        }
+        container.appendChild(list);
+        continue;
+      }
+      const paragraphLines = [];
+      while (
+        index < lines.length &&
+        lines[index].trim() &&
+        !markdownLineStartsBlock(lines[index])
+      ) {
+        paragraphLines.push(lines[index]);
+        index += 1;
+      }
+      if (paragraphLines.length) {
+        appendParagraph(paragraphLines);
+      } else {
+        appendParagraph([line]);
+        index += 1;
+      }
+    }
+    if (!container.childNodes.length) {
+      const empty = document.createElement("span");
+      empty.className = "muted-note";
+      empty.textContent = "Nothing to preview yet.";
+      container.appendChild(empty);
+    }
+  }
+
+  function refreshMarkdownPreview(textarea, force = false) {
+    if (!textarea) return;
+    const wrapper = textarea.closest(".markdown-composer");
+    const preview = wrapper ? wrapper.querySelector(".markdown-preview") : null;
+    if (!preview) return;
+    if (!force && preview.hidden) return;
+    const source = String(textarea.value || "");
+    if (source.length > MARKDOWN_PREVIEW_LIMIT) {
+      renderMarkdownInto(
+        preview,
+        `${source.slice(0, MARKDOWN_PREVIEW_LIMIT)}\n\n_Preview truncated…_`,
+      );
+    } else {
+      renderMarkdownInto(preview, source);
+    }
+  }
+
+  function notifyComposerInput(textarea) {
+    refreshMarkdownPreview(textarea);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function insertMarkdownText(textarea, text) {
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? start;
+    textarea.setRangeText(text, start, end, "end");
+    notifyComposerInput(textarea);
+  }
+
+  function wrapMarkdownSelection(textarea, before, after, placeholder) {
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? start;
+    const selected = textarea.value.slice(start, end);
+    const inner = selected || placeholder;
+    textarea.setRangeText(`${before}${inner}${after}`, start, end, "select");
+    textarea.setSelectionRange(
+      start + before.length,
+      start + before.length + inner.length,
+    );
+    notifyComposerInput(textarea);
+  }
+
+  function prefixMarkdownLines(textarea, prefix, pattern) {
+    const start = textarea.selectionStart ?? 0;
+    const end = textarea.selectionEnd ?? start;
+    const value = textarea.value;
+    const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+    let lineEnd = value.indexOf("\n", end);
+    if (lineEnd === -1) lineEnd = value.length;
+    const lines = value.slice(lineStart, lineEnd).split("\n");
+    const allPrefixed = lines.every((line) => pattern.test(line));
+    const next = lines
+      .map((line) => {
+        const clean = line.replace(pattern, "");
+        return allPrefixed ? clean : `${prefix}${clean}`;
+      })
+      .join("\n");
+    textarea.setRangeText(next, lineStart, lineEnd, "end");
+    textarea.setSelectionRange(lineStart, lineStart + next.length);
+    notifyComposerInput(textarea);
+  }
+
+  function applyMarkdownAction(textarea, action) {
+    if (!textarea) return;
+    if (action === "bold") {
+      wrapMarkdownSelection(textarea, "**", "**", "bold text");
+    } else if (action === "italic") {
+      wrapMarkdownSelection(textarea, "*", "*", "italic text");
+    } else if (action === "code") {
+      wrapMarkdownSelection(textarea, "`", "`", "code");
+    } else if (action === "heading") {
+      prefixMarkdownLines(textarea, "## ", MARKDOWN_LIST_PATTERNS.heading);
+    } else if (action === "bullet") {
+      prefixMarkdownLines(textarea, "- ", MARKDOWN_LIST_PATTERNS.bullet);
+    } else if (action === "numbered") {
+      prefixMarkdownLines(textarea, "1. ", MARKDOWN_LIST_PATTERNS.numbered);
+    } else if (action === "quote") {
+      prefixMarkdownLines(textarea, "> ", MARKDOWN_LIST_PATTERNS.quote);
+    }
+    textarea.focus();
+  }
+
+  function handleMarkdownKeydown(event) {
+    if (event.key !== "Enter" || event.isComposing) return;
+    const textarea = event.target;
+    if (!textarea || textarea.tagName !== "TEXTAREA") return;
+    if (event.shiftKey) {
+      // Shift+Enter always inserts a plain line break, even inside a list.
+      event.preventDefault();
+      insertMarkdownText(textarea, "\n");
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    if (start !== end) return;
+    const value = textarea.value;
+    const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+    const lineEndIndex = value.indexOf("\n", start);
+    const beforeCaret = value.slice(
+      lineStart,
+      start,
+    );
+    const bullet = /^(\s*)([-*+])\s+(.*)$/.exec(beforeCaret);
+    const numbered = /^(\s*)(\d+)([.)])\s+(.*)$/.exec(beforeCaret);
+    if (!bullet && !numbered) return;
+    event.preventDefault();
+    const content = bullet ? bullet[3] : numbered[4];
+    if (!content.trim()) {
+      const markerEnd = bullet
+        ? lineStart + bullet[1].length + bullet[2].length + 1
+        : lineStart +
+          numbered[1].length +
+          numbered[2].length +
+          numbered[3].length +
+          1;
+      if (start >= markerEnd) {
+        textarea.setRangeText("", lineStart, markerEnd, "end");
+        notifyComposerInput(textarea);
+      }
+      return;
+    }
+    const indent = bullet ? bullet[1] : numbered[1];
+    const marker = bullet
+      ? bullet[2]
+      : `${Number(numbered[2]) + 1}${numbered[3]}`;
+    textarea.setRangeText(
+      `\n${indent}${marker} `,
+      start,
+      end,
+      "end",
+    );
+    notifyComposerInput(textarea);
+  }
+
+  function setupMarkdownComposer(textarea) {
+    if (!textarea || textarea.dataset.mdReady === "1") return;
+    const wrapper = textarea.closest(".markdown-composer");
+    if (!wrapper) return;
+    textarea.dataset.mdReady = "1";
+    const preview = wrapper.querySelector(".markdown-preview");
+    const toolbar = wrapper.querySelector(".markdown-toolbar");
+    if (toolbar) {
+      toolbar.querySelectorAll("[data-md-action]").forEach((button) => {
+        button.addEventListener("click", () => {
+          const action = button.dataset.mdAction;
+          if (action === "preview") {
+            if (!preview) return;
+            const show = preview.hidden;
+            preview.hidden = !show;
+            button.setAttribute("aria-pressed", show ? "true" : "false");
+            button.classList.toggle("is-active", show);
+            button.title = show ? "Hide formatted preview" : "Show formatted preview";
+            if (show) refreshMarkdownPreview(textarea, true);
+            return;
+          }
+          applyMarkdownAction(textarea, action);
+        });
+      });
+    }
+    textarea.addEventListener("keydown", handleMarkdownKeydown);
+    textarea.addEventListener("input", () => refreshMarkdownPreview(textarea));
+    refreshMarkdownPreview(textarea, true);
+  }
+
+  function setupMarkdownComposers() {
+    document
+      .querySelectorAll(".markdown-composer textarea.markdown-input")
+      .forEach((textarea) => setupMarkdownComposer(textarea));
+  }
+
+  /* -------------------------------------------------------------------------
      API
   ------------------------------------------------------------------------- */
 
@@ -113,14 +628,20 @@
       }
     }
     ui.apiBase = window.location.origin;
-    const params = new URLSearchParams(window.location.search);
-    ui.token = params.get("token") || "";
+    // The API token is header-only and injected by the desktop shell via
+    // api_config.  Preview mode runs the local server with --no-token.
+    ui.token = "";
+  }
+
+  function authHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (ui.token) headers["X-ACC-Token"] = ui.token;
+    return headers;
   }
 
   async function api(path, options = {}) {
     const method = options.method || "GET";
-    const headers = {};
-    if (ui.token) headers["X-ACC-Token"] = ui.token;
+    const headers = authHeaders();
     let body;
     if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -179,6 +700,7 @@
 
   async function init() {
     bindStaticHandlers();
+    setupMarkdownComposers();
     bindPageNavigation();
     await resolveApi();
     try {
@@ -200,7 +722,22 @@
       });
       showToast("The automation engine did not start.", true);
     }
-    setInterval(tickCountdown, 1000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        tickCountdown();
+        scheduleCountdown();
+      } else if (ui.countdownTimer) {
+        clearTimeout(ui.countdownTimer);
+        ui.countdownTimer = null;
+      }
+    });
+    window.addEventListener("focus", () => {
+      tickCountdown();
+      scheduleCountdown();
+    });
+    tickCountdown();
+    scheduleCountdown();
+    window.addEventListener("beforeunload", closeEventStream);
   }
 
   function bindTrayEvents() {
@@ -210,6 +747,29 @@
     eventApi
       .listen("tray-toggle-detection", (event) => {
         setDetection(event.payload === true);
+      })
+      .catch(() => {});
+    eventApi
+      .listen("tauri://drag-enter", () => {
+        const zone = $("attachment-drop");
+        if (zone) zone.classList.add("is-dragover");
+      })
+      .catch(() => {});
+    eventApi
+      .listen("tauri://drag-leave", () => {
+        const zone = $("attachment-drop");
+        if (zone) zone.classList.remove("is-dragover");
+      })
+      .catch(() => {});
+    eventApi
+      .listen("tauri://drag-drop", (event) => {
+        const zone = $("attachment-drop");
+        if (zone) zone.classList.remove("is-dragover");
+        const paths =
+          event && event.payload && Array.isArray(event.payload.paths)
+            ? event.payload.paths
+            : [];
+        if (paths.length) addPaths(paths);
       })
       .catch(() => {});
   }
@@ -222,6 +782,14 @@
     ui.activity = Array.isArray(snapshot.activity) ? snapshot.activity.slice() : [];
     ui.chats = Array.isArray(snapshot.chats) ? snapshot.chats.slice() : [];
     ui.chatAppLabel = snapshot.chat_app_label || "";
+    ui.runState = snapshot.run_state || { active_task_id: null, tasks: [] };
+    ui.queue = normalizeQueue(snapshot.queue);
+    ui.permission = normalizePermission(snapshot.permission);
+    ui.attachmentMetadata = Array.isArray(snapshot.attachment_metadata)
+      ? snapshot.attachment_metadata.slice()
+      : [];
+    ui.providerCapabilities = snapshot.provider_capabilities || {};
+    ui.update = snapshot.update || null;
 
     $("version-label").textContent = `v${ui.version}`;
     $("license-subtitle").textContent = `AutoClaudeContinue v${ui.version} by KutaOS`;
@@ -230,45 +798,107 @@
     applyScale(ui.config.ui_scale || 100, false);
     renderConfig(ui.config);
     renderState(ui.state);
+    renderRunState();
     renderActivity();
     renderAttachments(true);
     renderPresets(true);
     renderChats(true);
+    renderStatusCheckResults();
+    renderUpdate();
     setCloseToTray(ui.config.minimize_to_tray !== false);
     await syncStartup(ui.config);
   }
 
-  function connectEvents() {
-    if (ui.events) {
-      ui.events.close();
-      ui.events = null;
+  function closeEventStream() {
+    if (ui.eventReconnectTimer) {
+      clearTimeout(ui.eventReconnectTimer);
+      ui.eventReconnectTimer = null;
     }
-    const query = ui.token ? `?token=${encodeURIComponent(ui.token)}` : "";
-    const source = new EventSource(`${ui.apiBase}/api/events${query}`);
-    ui.events = source;
-
-    const handle = (kind) => (event) => {
-      let payload;
+    if (ui.eventAbort) {
       try {
-        payload = JSON.parse(event.data);
-      } catch (error) {
-        console.warn("Bad event payload", error);
-        return;
+        ui.eventAbort.abort();
+      } catch (_error) {
+        /* already closed */
       }
-      handleEvent(kind, payload);
-    };
+      ui.eventAbort = null;
+    }
+  }
 
-    ["hello", "state", "chats", "draft_reset", "log", "dev_mode", "config"].forEach(
-      (kind) => source.addEventListener(kind, handle(kind)),
-    );
-
-    source.addEventListener("error", () => {
-      if (ui.state && ui.state.state !== "disabled") {
-        // EventSource reconnects automatically; don't replace the automation
-        // state with a scary error.  The sidebar keeps the last real state.
-        console.debug("Event stream reconnecting");
-      }
-    });
+  function connectEvents() {
+    closeEventStream();
+    const controller = new AbortController();
+    ui.eventAbort = controller;
+    const headers = authHeaders({ Accept: "text/event-stream" });
+    fetch(`${ui.apiBase}/api/events`, {
+      method: "GET",
+      headers,
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok || !response.body) {
+          throw new Error(`Event stream HTTP ${response.status}`);
+        }
+        ui.eventRetryMs = 1000;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let eventName = "message";
+        let dataLines = [];
+        const dispatch = () => {
+          if (!dataLines.length) return;
+          const raw = dataLines.join("\n");
+          const kind = eventName || "message";
+          eventName = "message";
+          dataLines = [];
+          let payload;
+          try {
+            payload = JSON.parse(raw);
+          } catch (error) {
+            console.warn("Bad event payload", error);
+            return;
+          }
+          handleEvent(kind, payload);
+        };
+        const consumeLine = (line) => {
+          if (line === "") {
+            dispatch();
+            return;
+          }
+          if (line.startsWith(":")) return;
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim() || "message";
+            return;
+          }
+          if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        };
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let index = buffer.indexOf("\n");
+          while (index >= 0) {
+            const line = buffer.slice(0, index).replace(/\r$/, "");
+            buffer = buffer.slice(index + 1);
+            consumeLine(line);
+            index = buffer.indexOf("\n");
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer) consumeLine(buffer.replace(/\r$/, ""));
+        consumeLine("");
+        throw new Error("Event stream closed");
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        if (ui.eventAbort === controller) ui.eventAbort = null;
+        console.debug("Event stream reconnecting", error);
+        const delay = ui.eventRetryMs;
+        ui.eventRetryMs = Math.min(ui.eventRetryMs * 2, 10000);
+        ui.eventReconnectTimer = setTimeout(connectEvents, delay);
+      });
   }
 
   function handleEvent(kind, payload) {
@@ -283,11 +913,32 @@
       ui.chats = Array.isArray(snapshot.chats) ? snapshot.chats.slice() : ui.chats;
       ui.chatAppLabel = snapshot.chat_app_label || ui.chatAppLabel;
       ui.version = snapshot.version || ui.version;
+      ui.runState = snapshot.run_state || ui.runState;
+      if (snapshot.queue) {
+        ui.queue = normalizeQueue(snapshot.queue);
+      }
+      if (snapshot.permission) {
+        ui.permission = normalizePermission(snapshot.permission);
+      }
+      if (Array.isArray(snapshot.attachment_metadata)) {
+        ui.attachmentMetadata = snapshot.attachment_metadata.slice();
+      }
+      if (snapshot.provider_capabilities) {
+        ui.providerCapabilities = snapshot.provider_capabilities;
+      }
+      if (snapshot.update) {
+        ui.update = snapshot.update;
+      }
+      ui.eventRetryMs = 1000;
       $("version-label").textContent = `v${ui.version}`;
       renderState(ui.state);
+      renderRunState();
       renderActivity();
       renderConfig(ui.config);
-      renderChats();
+      renderChats(true);
+      renderAttachments(true);
+      renderQueue();
+      renderUpdate();
       return;
     }
 
@@ -312,6 +963,7 @@
       }
       $("message-box").value = payload.message || "continue";
       $("message-box").dataset.dirty = "0";
+      refreshMarkdownPreview($("message-box"), true);
       renderPresets(true);
       renderAttachments(true);
       showMessageSaved("Sent message saved as a preset", "green", 2200);
@@ -342,6 +994,22 @@
       const next = payload.config || {};
       const previous = ui.config || {};
       ui.config = next;
+      if (
+        previous.app_target !== next.app_target ||
+        previous.chat_name !== next.chat_name ||
+        previous.terminal_tab !== next.terminal_tab
+      ) {
+        ui.chatsVerified = null;
+        ui.statusResults = [];
+        ui.lastStatusKey = "";
+        renderStatusCheckResults();
+      }
+      if (Array.isArray(payload.attachment_metadata)) {
+        ui.attachmentMetadata = payload.attachment_metadata.slice();
+      }
+      if (payload.provider_capabilities) {
+        ui.providerCapabilities = payload.provider_capabilities;
+      }
       if (previous.theme !== next.theme) {
         applyTheme(next.theme || "dark", false);
       }
@@ -352,6 +1020,65 @@
         setCloseToTray(next.minimize_to_tray !== false);
       }
       renderConfig(next, { preserveFocus: true });
+      return;
+    }
+
+    if (kind === "run_state") {
+      ui.runState = payload.run_state || payload;
+      if (!ui.runState || !Array.isArray(ui.runState.tasks)) {
+        ui.runState = { active_task_id: null, tasks: [] };
+      }
+      renderRunState();
+      return;
+    }
+
+    if (kind === "queue") {
+      ui.queue = normalizeQueue(payload.queue || payload);
+      renderQueue();
+      return;
+    }
+
+    if (kind === "queue_plan") {
+      ui.queuePlan = payload.plan || null;
+      renderQueuePlan();
+      return;
+    }
+
+    if (kind === "permission_assistant") {
+      ui.permission = normalizePermission(payload.permission || payload);
+      renderPermissionAssistant();
+      return;
+    }
+
+    if (kind === "status_check") {
+      ui.statusResults = Array.isArray(payload.results) ? payload.results : [];
+      renderStatusCheckResults();
+      return;
+    }
+
+    if (kind === "chat_verification") {
+      ui.chatsVerified = payload;
+      renderChatHintNote();
+      showToast(payload.message || "Chat verification finished.", !payload.ok);
+      return;
+    }
+
+    if (kind === "update") {
+      ui.update = payload.update || payload || null;
+      renderUpdate();
+      return;
+    }
+
+    if (kind === "identity_confirmed") {
+      if (payload.ok) {
+        const label = payload.label || APP_LABELS[payload.app] || "app";
+        ui.identityNotice = `Identity confirmed for ${label} (this session).`;
+        showToast(ui.identityNotice);
+      } else {
+        ui.identityNotice = "";
+        showToast("Could not confirm the window identity.", true);
+      }
+      return;
     }
   }
 
@@ -388,6 +1115,7 @@
     setSwitch($("active-switch"), config.defer_when_active !== false);
     setSwitch($("locked-switch"), config.pause_when_locked !== false);
     setSwitch($("light-switch"), (config.theme || "dark") === "light");
+    setSwitch($("terminal-paths-switch"), Boolean(config.terminal_include_file_paths));
 
     const messageBox = $("message-box");
     if (
@@ -398,6 +1126,7 @@
     ) {
       messageBox.value = config.message;
     }
+    refreshMarkdownPreview(messageBox);
 
     setInputWhenIdle(
       $("interval-input"),
@@ -439,6 +1168,16 @@
       String(config.terminal_ready_seconds ?? 12),
       preserveFocus,
     );
+    setInputWhenIdle(
+      $("attachments-files-input"),
+      String(config.attachments_max_files ?? 8),
+      preserveFocus,
+    );
+    setInputWhenIdle(
+      $("attachments-mb-input"),
+      String(config.attachments_max_file_mb ?? 25),
+      preserveFocus,
+    );
 
     document.querySelectorAll("[data-scale]").forEach((button) => {
       button.classList.toggle(
@@ -453,9 +1192,63 @@
       }).catch(() => {});
     }
 
+    renderPausedState();
+    renderProviderNote();
     renderPresets();
     renderChats();
     renderAttachments();
+    renderRunState();
+    renderQueue();
+    renderPermissionAssistant();
+    tickCountdown();
+    scheduleCountdown();
+  }
+
+  function currentProvider() {
+    const target = String((ui.config && ui.config.app_target) || "claude")
+      .trim()
+      .toLowerCase();
+    return target === "auto" ? "claude" : target;
+  }
+
+  function renderPausedState() {
+    const paused = Boolean(ui.config && ui.config.automation_paused);
+    const banner = $("paused-banner");
+    if (banner) banner.hidden = !paused;
+    const button = $("pause-automation");
+    if (button) {
+      button.textContent = paused ? "Automation paused" : "Pause automation";
+      button.classList.toggle("is-paused", paused);
+      button.setAttribute("aria-pressed", paused ? "true" : "false");
+      button.title = paused
+        ? "Automation is paused. Use Resume automation to allow scheduling and sending."
+        : "Emergency kill switch: pauses monitoring and all automatic or manual sends.";
+    }
+    const send = $("send-now");
+    if (send && !ui.sendPending) {
+      send.title = paused
+        ? "Resume automation before sending."
+        : "Submits your message now.";
+    }
+  }
+
+  function renderProviderNote() {
+    const note = $("attachment-provider-note");
+    if (!note) return;
+    const provider = currentProvider();
+    const capability = (ui.providerCapabilities || {})[provider];
+    if (!capability) {
+      note.textContent =
+        "Images and documents are validated locally; packaging depends on the target app.";
+      return;
+    }
+    const parts = [];
+    if (capability.images) parts.push("images upload natively");
+    if (capability.documents) parts.push("documents upload natively");
+    if (!parts.length) {
+      parts.push("automatic native upload is not available");
+    }
+    note.textContent = `${capability.label || APP_LABELS[provider] || provider}: ${parts.join("; ")}. ${capability.note || ""}`.trim();
   }
 
   function setInputWhenIdle(input, value, preserveFocus) {
@@ -543,68 +1336,245 @@
       hint.textContent =
         "Use the currently open chat, or refresh to list chats.";
     }
+    if (ui.chatsVerified && ui.chatsVerified.message) {
+      hint.textContent = `${hint.textContent} ${ui.chatsVerified.message}`;
+    }
+  }
+
+  function renderChatHintNote() {
+    updateChatHint();
+  }
+
+  function attachmentInfo(path, index) {
+    const metadata = Array.isArray(ui.attachmentMetadata)
+      ? ui.attachmentMetadata
+      : [];
+    const match =
+      metadata.find((item) => item && item.path === path) || metadata[index];
+    if (match && match.path === path) return match;
+    const name = basename(path);
+    const dot = name.lastIndexOf(".");
+    const extension = dot > 0 ? name.slice(dot).toLowerCase() : "";
+    const imageExtensions = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"];
+    return {
+      path,
+      name,
+      extension,
+      kind: imageExtensions.includes(extension) ? "image" : "document",
+      size: 0,
+      size_label: "",
+      exists: true,
+      supported: true,
+    };
+  }
+
+  function formatSize(bytes) {
+    const value = Number(bytes) || 0;
+    if (value <= 0) return "";
+    if (value < 1024) return `${value} B`;
+    if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`;
+    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function thumbKey(path) {
+    return `${ui.apiBase}|${path}`;
+  }
+
+  function loadThumbnail(path) {
+    const key = thumbKey(path);
+    if (thumbCache.has(key)) return Promise.resolve(thumbCache.get(key));
+    if (thumbPending.has(key)) return thumbPending.get(key);
+    const promise = fetch(
+      `${ui.apiBase}/api/attachment-thumb?path=${encodeURIComponent(path)}`,
+      { headers: authHeaders(), cache: "no-store" },
+    )
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.blob();
+      })
+      .then((blob) => {
+        const url = URL.createObjectURL(blob);
+        thumbCache.set(key, url);
+        thumbPending.delete(key);
+        return url;
+      })
+      .catch((error) => {
+        thumbPending.delete(key);
+        throw error;
+      });
+    thumbPending.set(key, promise);
+    return promise;
+  }
+
+  function releaseThumbnail(path) {
+    const key = thumbKey(path);
+    const url = thumbCache.get(key);
+    if (url) {
+      URL.revokeObjectURL(url);
+      thumbCache.delete(key);
+    }
+    thumbPending.delete(key);
   }
 
   function renderAttachments(force = false) {
     if (!ui.config) return;
-    const attachments = ui.config.attachments || [];
-    const key = JSON.stringify(attachments);
+    const attachments = Array.isArray(ui.config.attachments)
+      ? ui.config.attachments
+      : [];
+    const provider = currentProvider();
+    const capability = (ui.providerCapabilities || {})[provider] || {};
+    const metadataKey = (ui.attachmentMetadata || []).map((item) =>
+      item
+        ? [item.path, item.exists, item.supported, item.kind, item.size].join("|")
+        : "",
+    );
+    const key = JSON.stringify([attachments, metadataKey, provider, Boolean(capability.images), Boolean(capability.documents)]);
     if (!force && key === ui.lastAttachments) return;
     ui.lastAttachments = key;
+
+    // Drop cached blob URLs for attachments that are no longer configured.
+    const active = new Set(attachments);
+    Array.from(thumbCache.keys()).forEach((key) => {
+      const separator = key.indexOf("|");
+      const path = separator >= 0 ? key.slice(separator + 1) : key;
+      if (!active.has(path)) {
+        const url = thumbCache.get(key);
+        if (url) URL.revokeObjectURL(url);
+        thumbCache.delete(key);
+      }
+    });
 
     const list = $("attachment-list");
     const empty = $("images-empty");
     list.innerHTML = "";
 
+    const limitLabel = $("attachment-limit-label");
+    if (limitLabel) {
+      limitLabel.textContent = `Optional, up to ${ui.config.attachments_max_files || 8}`;
+    }
+
     if (!attachments.length) {
       empty.hidden = false;
       list.hidden = true;
-      $("attachment-hint").textContent = "Images are optional.";
+      $("attachment-hint").textContent = "Attachments are optional.";
       $("attachment-hint").className = "muted-note";
       return;
     }
 
     empty.hidden = true;
     list.hidden = false;
-    attachments.forEach((path) => {
+    let problemCount = 0;
+    attachments.forEach((path, index) => {
+      const info = attachmentInfo(path, index);
+      const kind = info.kind || "document";
+      const exists = info.exists !== false;
+      const supported = info.supported !== false;
+      const isImage = kind === "image";
+      if (!exists || !supported) problemCount += 1;
+
       const row = document.createElement("div");
       row.className = "attachment-row";
+      row.dataset.kind = kind;
 
-      const thumb = document.createElement("img");
-      thumb.className = "attachment-thumb";
-      thumb.alt = "";
-      const query = [
-        `path=${encodeURIComponent(path)}`,
-        ui.token ? `token=${encodeURIComponent(ui.token)}` : "",
-      ]
-        .filter(Boolean)
-        .join("&");
-      thumb.src = `${ui.apiBase}/api/attachment-thumb?${query}`;
-      thumb.addEventListener("error", () => {
-        thumb.style.visibility = "hidden";
-      });
+      if (isImage) {
+        const thumb = document.createElement("img");
+        thumb.className = "attachment-thumb is-missing";
+        thumb.alt = "";
+        thumb.addEventListener("load", () => thumb.classList.remove("is-missing"));
+        thumb.addEventListener("error", () => thumb.classList.add("is-missing"));
+        loadThumbnail(path)
+          .then((url) => {
+            if (!thumb.isConnected) return;
+            thumb.src = url;
+          })
+          .catch(() => thumb.classList.add("is-missing"));
+        row.appendChild(thumb);
+      } else {
+        const icon = document.createElement("span");
+        icon.className = "attachment-kind-icon";
+        icon.setAttribute("aria-hidden", "true");
+        icon.textContent =
+          kind === "code"
+            ? "CODE"
+            : kind === "image"
+              ? "IMG"
+              : kind === "document"
+                ? "DOC"
+                : "FILE";
+        row.appendChild(icon);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "attachment-meta";
+
+      const top = document.createElement("div");
+      top.className = "attachment-meta-top";
 
       const name = document.createElement("span");
       name.className = "attachment-name";
-      name.textContent = truncate(basename(path), 30);
-      name.title = path;
+      name.textContent = truncate(info.name || basename(path), 30);
+      name.title = info.name || basename(path);
+      top.appendChild(name);
+
+      const extension =
+        info.extension || (basename(path).includes(".") ? `.${basename(path).split(".").pop()}` : "");
+      if (extension) {
+        const ext = document.createElement("span");
+        ext.className = "attachment-ext";
+        ext.textContent = extension.replace(/^\./, "") || "file";
+        top.appendChild(ext);
+      }
+
+      const badge = document.createElement("span");
+      badge.className = "attachment-badge";
+      let subText = "";
+      const size = formatSize(info.size) || info.size_label || "";
+      if (!exists) {
+        badge.textContent = "Missing";
+        badge.classList.add("is-warn");
+        subText = "File not found on disk.";
+      } else if (!supported) {
+        badge.textContent = "Unsupported";
+        badge.classList.add("is-warn");
+        subText = "This file type cannot be attached automatically.";
+      } else if (isImage) {
+        const native = capability.images !== false;
+        badge.textContent = native ? "Image" : "Manual attach";
+        badge.classList.add(native ? "is-ok" : "is-warn");
+        subText = [size, "Uploads with the message"].filter(Boolean).join(" · ");
+      } else {
+        badge.textContent = "Manual attach";
+        badge.classList.add("is-warn");
+        subText = [size, kind === "code" ? "Code file" : "Document", "Upload manually when prompted"]
+          .filter(Boolean)
+          .join(" · ");
+      }
+      top.appendChild(badge);
+      meta.appendChild(top);
+
+      const sub = document.createElement("span");
+      sub.className = `attachment-sub${!exists || !supported ? " is-warn" : ""}`;
+      sub.textContent = subText;
+      meta.appendChild(sub);
+      row.appendChild(meta);
 
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "attachment-remove";
-      remove.title = "Remove image";
-      remove.setAttribute("aria-label", "Remove image");
+      remove.title = "Remove attachment";
+      remove.setAttribute("aria-label", `Remove ${info.name || basename(path)}`);
       remove.innerHTML =
         '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>';
       remove.addEventListener("click", () => removeAttachment(path));
+      row.appendChild(remove);
 
-      row.append(thumb, name, remove);
       list.appendChild(row);
     });
 
     const count = attachments.length;
-    $("attachment-hint").textContent = `${count} image${count === 1 ? "" : "s"} attached.`;
-    $("attachment-hint").className = "muted-note";
+    $("attachment-hint").textContent = `${count} file${count === 1 ? "" : "s"} attached.`;
+    $("attachment-hint").className =
+      problemCount > 0 ? "muted-note text-orange" : "muted-note";
   }
 
   function renderState(state) {
@@ -635,8 +1605,18 @@
       $("status-reset").textContent = "No reset scheduled";
     } else if (state.state === "disabled") {
       $("status-reset").textContent = "Detection is paused";
-    } else if (state.state === "sent") {
+    } else if (state.state === "paused") {
+      $("status-reset").textContent = "Automation is paused";
+    } else if (state.state === "sent" || state.state === "submitted_unconfirmed") {
       $("status-reset").textContent = "Message delivered";
+    } else if (state.state === "needs_review") {
+      $("status-reset").textContent = "Waiting for your review";
+    } else if (state.state === "unverified") {
+      $("status-reset").textContent = "Window identity unverified";
+    } else if (state.state === "ready") {
+      $("status-reset").textContent = "Ready to send";
+    } else if (state.state === "possible_limit") {
+      $("status-reset").textContent = "Possible limit — verify manually";
     } else {
       $("status-reset").textContent = "No reset scheduled";
     }
@@ -645,6 +1625,1514 @@
       resetSendButton();
     }
     tickCountdown();
+    scheduleCountdown();
+  }
+
+  function shortHash(value) {
+    const text = String(value || "");
+    return text ? text.slice(0, 8) : "—";
+  }
+
+  function selectedTask() {
+    const runState = ui.runState || { active_task_id: null, tasks: [] };
+    const tasks = Array.isArray(runState.tasks) ? runState.tasks : [];
+    if (runState.active_task_id) {
+      const active = tasks.find((task) => task && task.id === runState.active_task_id);
+      if (active) return { task: active, active: true };
+    }
+    if (tasks.length) return { task: tasks[tasks.length - 1], active: false };
+    return { task: null, active: false };
+  }
+
+  function taskNextAction(task, active, paused) {
+    const status = String((task && task.status) || "");
+    if (paused && active) {
+      return "Automation paused — resume automation before continuing.";
+    }
+    switch (status) {
+      case "draft":
+      case "queued":
+        return "Waiting for the scheduler.";
+      case "waiting_for_limit":
+        return "Waiting for the rate-limit window to reset.";
+      case "ready":
+        return "Ready to send when the target app is idle.";
+      case "sending":
+        return "Confirming the submission — do not interact with the app.";
+      case "submitted_unconfirmed":
+        return "Submission unconfirmed — review the chat before resuming.";
+      case "submitted_confirmed":
+      case "waiting_for_response":
+        return "Waiting for the agent to finish responding.";
+      case "response_complete":
+        return "Review the response, then mark complete.";
+      case "needs_user_review":
+        return task && task.resume_requires_opt_in
+          ? "Review required — resume reviewed, mark complete, or cancel."
+          : "Review required, then resume, mark complete, or cancel.";
+      case "paused":
+        return "Paused — use Resume reviewed when you are ready.";
+      case "failed":
+        return "Failed — resume reviewed or cancel.";
+      case "cancelled":
+        return "Cancelled — no further action.";
+      default:
+        return "No active task.";
+    }
+  }
+
+  function renderRunState() {
+    const runState = ui.runState || { active_task_id: null, tasks: [] };
+    const key = JSON.stringify([
+      runState.active_task_id,
+      runState.tasks,
+      Boolean(ui.config && ui.config.automation_paused),
+    ]);
+    if (key === ui.lastRunStateKey) return;
+    ui.lastRunStateKey = key;
+
+    const { task, active } = selectedTask();
+    const paused = Boolean(ui.config && ui.config.automation_paused);
+    const status = task ? String(task.status || "") : "";
+    const label = task
+      ? TASK_STATUS_LABELS[status] || titleCase(status)
+      : "Idle";
+    const pill = $("task-card-status");
+    if (pill) {
+      pill.textContent = label;
+      pill.className = `task-status ${task ? TASK_STATUS_CLASS[status] || "" : "task-status-idle"}`;
+    }
+    const subtitle = $("task-card-subtitle");
+    if (subtitle) {
+      subtitle.textContent = task
+        ? `${active ? "Active task" : "Latest task"} · ${shortHash(task.id)}`
+        : "No active task";
+    }
+    const setText = (id, text) => {
+      const element = $(id);
+      if (element) element.textContent = text;
+    };
+    setText(
+      "task-card-provider",
+      task ? APP_LABELS[String(task.provider || "").toLowerCase()] || task.provider || "—" : "—",
+    );
+    setText("task-card-chat", task ? task.chat_name || "Current chat" : "—");
+    setText(
+      "task-card-prompt",
+      task ? `Prompt ${shortHash(task.message_hash)}` : "—",
+    );
+    setText(
+      "task-card-attachments",
+      task ? String(Number(task.attachment_count) || 0) : "0",
+    );
+    setText("task-card-next", taskNextAction(task, active, paused));
+    let reason = task && task.last_reason ? String(task.last_reason) : "";
+    if (ui.identityNotice) {
+      reason = reason ? `${reason} · ${ui.identityNotice}` : ui.identityNotice;
+    }
+    setText("task-card-reason", reason);
+
+    const buttons = {
+      "task-action-pause": Boolean(task) && !["paused", "cancelled", "response_complete"].includes(status),
+      "task-action-takeover": Boolean(task) && !["paused", "cancelled", "response_complete"].includes(status),
+      "task-action-complete": Boolean(task) && !["response_complete", "cancelled"].includes(status),
+      "task-action-cancel": Boolean(task) && !["response_complete", "cancelled"].includes(status),
+      "task-action-resume": Boolean(task) && ["needs_user_review", "paused", "failed"].includes(status),
+    };
+    Object.entries(buttons).forEach(([id, enabled]) => {
+      const button = $(id);
+      if (button) {
+        button.disabled = !enabled;
+        button.hidden = !task;
+      }
+    });
+  }
+
+  async function taskAction(action) {
+    const { task } = selectedTask();
+    if (!task) {
+      showToast("There is no task to update.");
+      return;
+    }
+    try {
+      await api("/api/tasks/action", {
+        method: "POST",
+        body: { action, task_id: task.id },
+      });
+      showToast(`Task ${String(action).replace(/_/g, " ")} requested.`);
+    } catch (error) {
+      showToast(`Could not update the task: ${error.message}`, true);
+    }
+  }
+
+  async function checkStatus() {
+    try {
+      await api("/api/check-status", { method: "POST", body: {} });
+      showToast("Read-only status check requested.");
+    } catch (error) {
+      showToast(`Could not check status: ${error.message}`, true);
+    }
+  }
+
+  function renderStatusCheckResults() {
+    const container = $("status-check-results");
+    if (!container) return;
+    const results = Array.isArray(ui.statusResults) ? ui.statusResults : [];
+    const key = JSON.stringify(results);
+    if (key === ui.lastStatusKey) return;
+    ui.lastStatusKey = key;
+    container.innerHTML = "";
+    if (!results.length) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    results.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "status-check-row";
+      const badge = document.createElement("span");
+      const status = String(item.status || "not_found");
+      badge.className = `status-check-badge is-${status}`;
+      badge.textContent = STATUS_CHECK_LABELS[status] || titleCase(status);
+      const detail = document.createElement("span");
+      detail.className = "status-check-detail";
+      const label = item.label || APP_LABELS[item.app] || item.app || "App";
+      const chat = item.chat_title ? ` · Chat: ${item.chat_title}` : "";
+      detail.textContent = `${label}${chat} — ${item.detail || ""}`;
+      row.append(badge, detail);
+      container.appendChild(row);
+    });
+  }
+
+  async function setAutomationPaused(paused) {
+    try {
+      const result = await api("/api/automation", {
+        method: "POST",
+        body: { paused: Boolean(paused) },
+      });
+      if (result && result.config) {
+        ui.config = result.config;
+        renderConfig(result.config, { preserveFocus: true });
+      }
+      showToast(paused ? "Automation paused." : "Automation resumed.");
+    } catch (error) {
+      showToast(`Could not change automation: ${error.message}`, true);
+      if (ui.config) renderConfig(ui.config, { preserveFocus: true });
+    }
+  }
+
+  async function verifyChat() {
+    try {
+      await api("/api/chats/verify", { method: "POST", body: {} });
+      showToast("Verifying the selected chat (read-only)…");
+    } catch (error) {
+      showToast(`Could not verify the chat: ${error.message}`, true);
+    }
+  }
+
+  async function confirmIdentity() {
+    try {
+      await api("/api/identity/confirm", { method: "POST", body: {} });
+      showToast("Checking window identity…");
+    } catch (error) {
+      showToast(`Could not confirm window identity: ${error.message}`, true);
+    }
+  }
+
+  /* -------------------------------------------------------------------------
+     Stage B: task queue
+  ------------------------------------------------------------------------- */
+
+  function normalizeQueue(queue) {
+    const source = queue && typeof queue === "object" ? queue : {};
+    return {
+      jobs: Array.isArray(source.jobs) ? source.jobs.slice() : [],
+      count: Number(source.count) || 0,
+      awaiting_advance: Boolean(source.awaiting_advance),
+      advance_gate_job_id: source.advance_gate_job_id || null,
+      order_policy: source.order_policy || "sequential",
+      circuits:
+        source.circuits && typeof source.circuits === "object"
+          ? source.circuits
+          : {},
+    };
+  }
+
+  function formatQueueTime(value) {
+    const date = value instanceof Date ? value : parseDate(value);
+    if (!date) return "—";
+    return date.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
+  function queueProviderLabel(provider) {
+    return APP_LABELS[String(provider || "").toLowerCase()] || provider || "—";
+  }
+
+  function queueDestination(job) {
+    const chat = String((job && job.chat_name) || "").trim();
+    const id = String((job && job.chat_id) || "").trim();
+    if (chat && id) return `${chat} (${id})`;
+    if (chat) return chat;
+    if (id) return id;
+    return "Current chat";
+  }
+
+  function sortedQueueJobs() {
+    const jobs = Array.isArray(ui.queue && ui.queue.jobs) ? ui.queue.jobs : [];
+    return jobs
+      .slice()
+      .sort(
+        (a, b) =>
+          (Number(a && a.priority_index) || 0) -
+          (Number(b && b.priority_index) || 0),
+      );
+  }
+
+  function queueNextEligibleLabel(jobs) {
+    const active = jobs.filter(
+      (job) => job && QUEUE_ACTIVE_STATUSES.has(job.status),
+    );
+    if (!active.length) return "—";
+    const now = Date.now();
+    let earliest = null;
+    for (const job of active) {
+      const date = parseDate(job.next_eligible_at);
+      if (!date || date.getTime() <= now) return "Now";
+      if (!earliest || date.getTime() < earliest.date.getTime()) {
+        earliest = { job, date };
+      }
+    }
+    if (!earliest) return "Now";
+    return `${earliest.job.name || "Job"} · ${formatQueueTime(earliest.date)}`;
+  }
+
+  function queueLastTransitionLabel(jobs) {
+    let latest = null;
+    for (const job of jobs) {
+      if (!job) continue;
+      const date = parseDate(job.last_transition_at || job.updated_at);
+      if (!date) continue;
+      if (!latest || date.getTime() > latest.date.getTime()) {
+        latest = { job, date };
+      }
+    }
+    if (!latest) return "—";
+    const job = latest.job;
+    const statusLabel =
+      QUEUE_STATUS_LABELS[job.status] || titleCase(job.status || "");
+    const reason = String(job.last_reason || "").trim();
+    const detail = reason
+      ? `${job.name || "Job"} → ${statusLabel} (${reason})`
+      : `${job.name || "Job"} → ${statusLabel}`;
+    return `${detail} · ${formatQueueTime(latest.date)}`;
+  }
+
+  function renderQueue() {
+    if (!ui.config) return;
+    setSwitch(
+      $("queue-auto-advance-switch"),
+      Boolean(ui.config.queue_auto_advance),
+    );
+    setSwitch($("queue-dry-mode-switch"), Boolean(ui.config.dry_run));
+    const order = $("queue-order");
+    if (order && document.activeElement !== order) {
+      order.value =
+        ui.config.queue_order === "eligible_first"
+          ? "eligible_first"
+          : "sequential";
+    }
+    renderQueueList();
+    renderQueuePlan();
+  }
+
+  function renderQueueList() {
+    const list = $("queue-list");
+    if (!list) return;
+    const queue = ui.queue || EMPTY_QUEUE;
+    const jobs = sortedQueueJobs();
+    const paused = Boolean(ui.config && ui.config.automation_paused);
+    const dryRun = Boolean(ui.config && ui.config.dry_run);
+    const key = JSON.stringify([
+      jobs,
+      paused,
+      dryRun,
+      queue.awaiting_advance,
+      queue.advance_gate_job_id,
+      ui.config ? ui.config.queue_order : "",
+    ]);
+    if (key === ui.lastQueueKey) return;
+    ui.lastQueueKey = key;
+
+    const activeCount = jobs.filter((job) =>
+      QUEUE_ACTIVE_STATUSES.has(job.status),
+    ).length;
+    const summaryParts = [
+      `${jobs.length} task${jobs.length === 1 ? "" : "s"}`,
+    ];
+    if (activeCount) summaryParts.push(`${activeCount} active`);
+    if (paused) summaryParts.push("automation paused");
+    else if (dryRun) summaryParts.push("dry run");
+    if (queue.awaiting_advance) summaryParts.push("holding for auto-advance");
+    const strictOrder =
+      !ui.config || ui.config.queue_order !== "eligible_first";
+    const orderLabel = strictOrder ? "strict sequential" : "eligible task first";
+    summaryParts.push(`order: ${orderLabel}`);
+    if (jobs.length && strictOrder) summaryParts.push("top task runs first");
+    $("queue-summary").textContent = jobs.length
+      ? summaryParts.join(" · ")
+      : "No tasks yet. Press New to create a task card.";
+    const priorityHint = $("queue-priority-hint");
+    if (priorityHint) {
+      priorityHint.textContent = "Drag cards to reorder — ";
+      const priorityStrong = document.createElement("strong");
+      priorityStrong.textContent = strictOrder
+        ? "top task runs first"
+        : "first eligible task runs first";
+      priorityHint.appendChild(priorityStrong);
+    }
+
+    const pill = $("queue-status-pill");
+    if (pill) {
+      let label = "Idle";
+      let cls = "task-status task-status-idle";
+      if (paused) {
+        label = "Paused";
+        cls = "task-status is-paused";
+      } else if (dryRun) {
+        label = "Dry run";
+        cls = "task-status is-waiting";
+      } else if (jobs.some((job) => job.status === "sending")) {
+        label = "Sending";
+        cls = "task-status is-sending";
+      } else if (queue.awaiting_advance) {
+        label = "Awaiting advance";
+        cls = "task-status is-waiting";
+      } else if (jobs.some((job) => job.status === "waiting_limit")) {
+        label = "Waiting";
+        cls = "task-status is-waiting";
+      } else if (jobs.some((job) => job.status === "waiting_response")) {
+        label = "Responding";
+        cls = "task-status is-sending";
+      } else if (
+        jobs.some(
+          (job) => job.status === "needs_review" || job.status === "failed",
+        )
+      ) {
+        label = "Needs review";
+        cls = "task-status is-review";
+      } else if (activeCount) {
+        label = "Queued";
+        cls = "task-status is-active";
+      }
+      pill.textContent = label;
+      pill.className = cls;
+    }
+
+    const active =
+      jobs.find((job) => job.status === "sending") ||
+      jobs.find((job) => QUEUE_ACTIVE_STATUSES.has(job.status)) ||
+      null;
+    $("queue-active-job").textContent = active
+      ? `${active.name || "Job"} · ${queueProviderLabel(active.provider)} · ${
+          QUEUE_STATUS_LABELS[active.status] || titleCase(active.status || "")
+        }`
+      : "—";
+    $("queue-next-eligible").textContent = queueNextEligibleLabel(jobs);
+    $("queue-last-transition").textContent = queueLastTransitionLabel(jobs);
+
+    list.innerHTML = "";
+    if (!jobs.length) {
+      const empty = document.createElement("div");
+      empty.className = "queue-empty";
+      empty.textContent =
+        "No tasks yet. Press New to create a task card with a message, image prompt, and destination chat.";
+      list.appendChild(empty);
+      return;
+    }
+    jobs.forEach((job, index) => {
+      list.appendChild(
+        queueJobRow(job, index, jobs.length, paused, dryRun),
+      );
+    });
+  }
+
+  function queueMetaItem(label, value) {
+    const item = document.createElement("div");
+    item.className = "queue-meta-item";
+    const term = document.createElement("span");
+    term.className = "queue-meta-label";
+    term.textContent = label;
+    const detail = document.createElement("span");
+    detail.className = "queue-meta-value";
+    detail.textContent = value;
+    item.append(term, detail);
+    return item;
+  }
+
+  function queueActionButton(label, className, handler, options = {}) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `btn btn-small ${className}`;
+    button.textContent = label;
+    if (options.title) button.title = options.title;
+    if (options.disabled) button.disabled = true;
+    button.addEventListener("click", handler);
+    return button;
+  }
+
+  function clearQueueDropMarkers() {
+    document
+      .querySelectorAll(".queue-item.is-drop-before, .queue-item.is-drop-after")
+      .forEach((node) => {
+        node.classList.remove("is-drop-before", "is-drop-after");
+      });
+  }
+
+  function finishQueueDrag() {
+    ui.queueDragJobId = "";
+    clearQueueDropMarkers();
+    document.querySelectorAll(".queue-item.is-dragging").forEach((node) => {
+      node.classList.remove("is-dragging");
+    });
+  }
+
+  function queueDragOver(event, article, job) {
+    if (!ui.queueDragJobId || ui.queueDragJobId === job.id) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    const rect = article.getBoundingClientRect();
+    const before = event.clientY < rect.top + rect.height / 2;
+    clearQueueDropMarkers();
+    article.classList.add(before ? "is-drop-before" : "is-drop-after");
+  }
+
+  function queueDrop(event, article, job) {
+    const dragId =
+      ui.queueDragJobId ||
+      (event.dataTransfer && event.dataTransfer.getData("text/plain")) ||
+      "";
+    if (!dragId || dragId === job.id) return;
+    event.preventDefault();
+    const rect = article.getBoundingClientRect();
+    const before =
+      article.classList.contains("is-drop-before") ||
+      (!article.classList.contains("is-drop-after") &&
+        event.clientY < rect.top + rect.height / 2);
+    clearQueueDropMarkers();
+    finishQueueDrag();
+    const jobs = sortedQueueJobs();
+    const remaining = jobs.filter((item) => item && item.id !== dragId);
+    const targetIndex = remaining.findIndex(
+      (item) => item && item.id === job.id,
+    );
+    if (targetIndex < 0) return;
+    const nextIndex = targetIndex + (before ? 0 : 1);
+    const currentIndex = jobs.findIndex((item) => item && item.id === dragId);
+    if (nextIndex === currentIndex) return;
+    const strictOrder =
+      !ui.config || ui.config.queue_order !== "eligible_first";
+    queueJobAction(
+      "reorder",
+      dragId,
+      { index: nextIndex },
+      {
+        toast: strictOrder
+          ? "Task priority updated — top task runs first."
+          : "Task priority updated — first eligible task runs first.",
+      },
+    );
+  }
+
+  function queueJobRow(job, index, total, paused, dryRun) {
+    const status = String(job.status || "draft");
+    const name = job.name || "Untitled task";
+    const article = document.createElement("article");
+    article.className = `queue-item is-${status}`;
+    article.dataset.jobId = job.id || "";
+    article.draggable = true;
+    article.addEventListener("dragstart", (event) => {
+      if (!event.dataTransfer) return;
+      ui.queueDragJobId = job.id || "";
+      event.dataTransfer.effectAllowed = "move";
+      try {
+        event.dataTransfer.setData("text/plain", job.id || "");
+      } catch (_error) {
+        /* ignore */
+      }
+      article.classList.add("is-dragging");
+    });
+    article.addEventListener("dragover", (event) =>
+      queueDragOver(event, article, job),
+    );
+    article.addEventListener("dragleave", (event) => {
+      if (event.relatedTarget && article.contains(event.relatedTarget)) return;
+      article.classList.remove("is-drop-before", "is-drop-after");
+    });
+    article.addEventListener("drop", (event) =>
+      queueDrop(event, article, job),
+    );
+    article.addEventListener("dragend", finishQueueDrag);
+
+    const header = document.createElement("div");
+    header.className = "queue-item-head";
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "queue-item-title";
+    const dragHandle = document.createElement("span");
+    dragHandle.className = "queue-drag-handle";
+    dragHandle.textContent = "↕";
+    dragHandle.title = "Drag to change priority";
+    dragHandle.setAttribute("aria-hidden", "true");
+    const orderBadge = document.createElement("span");
+    orderBadge.className = "queue-order-badge";
+    orderBadge.textContent = String(index + 1);
+    orderBadge.title =
+      index === 0
+        ? "Priority 1 — runs first"
+        : `Priority ${index + 1}`;
+    const title = document.createElement("strong");
+    title.className = "queue-item-name";
+    title.textContent = name;
+    title.title = name;
+    titleWrap.append(dragHandle, orderBadge, title);
+    if (index === 0) {
+      const firstBadge = document.createElement("span");
+      firstBadge.className = "queue-first-badge";
+      firstBadge.textContent = "Runs first";
+      titleWrap.appendChild(firstBadge);
+    }
+    const pill = document.createElement("span");
+    pill.className = `task-status ${QUEUE_STATUS_CLASS[status] || "task-status-idle"}`;
+    pill.textContent = QUEUE_STATUS_LABELS[status] || titleCase(status);
+    header.append(titleWrap, pill);
+
+    const meta = document.createElement("div");
+    meta.className = "queue-item-meta";
+    meta.append(
+      queueMetaItem("Provider", queueProviderLabel(job.provider)),
+      queueMetaItem("Destination", queueDestination(job)),
+      queueMetaItem(
+        "Prompt",
+        job.prompt_label ||
+          `Prompt ${shortHash(job.prompt_hash)}`,
+      ),
+      queueMetaItem(
+        "Attachments",
+        String(Number(job.attachment_count) || 0),
+      ),
+    );
+    const eligibleDate = parseDate(job.next_eligible_at);
+    let eligibleText = eligibleDate ? formatQueueTime(eligibleDate) : "Now / when verified";
+    if (job.next_eligible_reason) {
+      eligibleText = `${eligibleText} · ${job.next_eligible_reason}`;
+    }
+    meta.append(queueMetaItem("Next eligible", eligibleText));
+    const submitted = job.last_submitted_at
+      ? `${formatQueueTime(job.last_submitted_at)} · ${shortHash(job.last_submitted_message_hash)} · ${titleCase(job.last_response_state || "unknown")}`
+      : "Not submitted";
+    meta.append(queueMetaItem("Last submitted", submitted));
+    const continuationText = job.auto_continuation
+      ? `On · ${Number(job.continuations_sent) || 0}/${Number(job.max_continuations) || 0} used`
+      : `Off · ${Number(job.continuations_sent) || 0} sent`;
+    const retryText = `${Number(job.retry_count) || 0}/${Number(job.max_retries) || 0}`;
+    meta.append(
+      queueMetaItem(
+        "Submissions",
+        `${Number(job.submissions) || 0} · ${continuationText} · retries ${retryText}`,
+      ),
+    );
+
+    article.append(header, meta);
+
+    const reason = String(job.last_reason || "").trim();
+    if (reason) {
+      const reasonNode = document.createElement("p");
+      reasonNode.className = "queue-item-reason muted-note";
+      reasonNode.textContent = `${reason} · ${formatQueueTime(job.last_transition_at)}`;
+      article.appendChild(reasonNode);
+    }
+
+    const history = Array.isArray(job.history) ? job.history : [];
+    if (history.length) {
+      const details = document.createElement("details");
+      details.className = "queue-history";
+      const summary = document.createElement("summary");
+      summary.textContent = `Audit history (${history.length})`;
+      const listNode = document.createElement("ol");
+      listNode.className = "queue-history-list";
+      history.slice(-20).forEach((entry) => {
+        if (!entry) return;
+        const row = document.createElement("li");
+        const from = entry.from ? `${entry.from} → ` : "";
+        row.textContent = `${formatQueueTime(entry.at)} · ${from}${entry.to || ""}${entry.reason ? ` · ${entry.reason}` : ""}`;
+        listNode.appendChild(row);
+      });
+      details.append(summary, listNode);
+      article.appendChild(details);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "queue-item-actions";
+    actions.append(
+      queueActionButton(
+        "Up",
+        "btn-ghost btn-tiny",
+        () =>
+          queueJobAction("reorder", job.id, { direction: "up" }),
+        { disabled: index === 0, title: "Move up" },
+      ),
+      queueActionButton(
+        "Down",
+        "btn-ghost btn-tiny",
+        () =>
+          queueJobAction("reorder", job.id, { direction: "down" }),
+        { disabled: index === total - 1, title: "Move down" },
+      ),
+      queueActionButton("Edit", "btn-outline", () => editQueueJob(job.id), {
+        disabled: status === "sending",
+      }),
+      queueActionButton("Duplicate", "btn-soft", () =>
+        queueJobAction("duplicate", job.id, {}, { toast: "Job duplicated as a draft." }),
+      ),
+    );
+    if (QUEUE_SENDABLE_STATUSES.has(status)) {
+      const blocked = paused || dryRun;
+      actions.appendChild(
+        queueActionButton(
+          "Send now",
+          "btn-primary",
+          () => {
+            const message = `Send "${name}" now? This submits the prompt to ${queueProviderLabel(job.provider)} — ${queueDestination(job)}.`;
+            if (!window.confirm(message)) return;
+            queueJobAction("send_now", job.id, {}, { toast: "Job send requested." });
+          },
+          {
+            disabled: blocked,
+            title: paused
+              ? "Resume automation first."
+              : dryRun
+                ? "Dry run mode never sends."
+                : "Submit this job now.",
+          },
+        ),
+      );
+    }
+    if (
+      ["draft", "queued", "waiting_limit", "waiting_response", "ready", "needs_review", "failed"].includes(
+        status,
+      )
+    ) {
+      actions.appendChild(
+        queueActionButton("Pause", "btn-outline", () =>
+          queueJobAction("pause", job.id, {}, { toast: "Job paused." }),
+        ),
+      );
+    }
+    if (["draft", "paused", "needs_review", "failed"].includes(status)) {
+      actions.appendChild(
+        queueActionButton("Resume", "btn-primary", () =>
+          queueJobAction("resume", job.id, {}, { toast: "Job resumed." }),
+        ),
+      );
+    }
+    if (status !== "completed" && status !== "cancelled") {
+      actions.append(
+        queueActionButton(
+          "Mark complete",
+          "btn-soft",
+          () => {
+            if (!window.confirm(`Mark "${name}" complete? Completed jobs cannot be resumed.`)) return;
+            queueJobAction("complete", job.id, {}, { toast: "Job marked complete." });
+          },
+        ),
+        queueActionButton(
+          "Cancel",
+          "btn-danger-soft",
+          () => {
+            if (!window.confirm(`Cancel "${name}"? Cancelled jobs cannot be resumed.`)) return;
+            queueJobAction("cancel", job.id, {}, { toast: "Job cancelled." });
+          },
+        ),
+      );
+    }
+    actions.appendChild(
+      queueActionButton(
+        "Delete",
+        "btn-ghost btn-tiny",
+        () => {
+          if (!window.confirm(`Delete "${name}" from the queue? This also removes its stored prompt and attachment list.`)) return;
+          queueJobAction("delete", job.id, {}, { toast: "Job deleted." });
+        },
+        { disabled: status === "sending" },
+      ),
+    );
+    article.appendChild(actions);
+    return article;
+  }
+
+  function renderQueuePlan() {
+    const panel = $("queue-plan");
+    if (!panel) return;
+    const plan = ui.queuePlan;
+    if (!plan) {
+      panel.hidden = true;
+      return;
+    }
+    const key = JSON.stringify(plan);
+    if (key === ui.lastQueuePlanKey) return;
+    ui.lastQueuePlanKey = key;
+    panel.hidden = false;
+    panel.innerHTML = "";
+    const label = document.createElement("strong");
+    label.textContent = `Next planned step (${titleCase(plan.action || "idle")})`;
+    const detail = document.createElement("span");
+    const subject = plan.job_name
+      ? `${plan.job_name}${plan.provider ? ` · ${queueProviderLabel(plan.provider)}` : ""}${plan.chat_name ? ` · ${plan.chat_name}` : ""}: `
+      : "";
+    detail.textContent = `${subject}${plan.detail || ""}`;
+    const note = document.createElement("span");
+    note.className = "muted-note";
+    note.textContent = "Preview only — nothing was focused or sent.";
+    panel.append(label, detail, note);
+  }
+
+  async function queueJobAction(action, jobId, extra = {}, options = {}) {
+    const body = { action, ...extra };
+    if (jobId) body.job_id = jobId;
+    try {
+      const result = await api("/api/queue/action", {
+        method: "POST",
+        body,
+      });
+      if (result && result.queue) {
+        ui.queue = normalizeQueue(result.queue);
+        renderQueue();
+      }
+      if (options.toast) showToast(options.toast);
+      return result;
+    } catch (error) {
+      showToast(`Could not update the queue: ${error.message}`, true);
+      return null;
+    }
+  }
+
+  async function previewQueue() {
+    try {
+      const result = await api("/api/queue/dry-run", {
+        method: "POST",
+        body: {},
+      });
+      if (result && result.queue) ui.queue = normalizeQueue(result.queue);
+      ui.queuePlan = result && result.plan ? result.plan : null;
+      ui.lastQueuePlanKey = "";
+      renderQueue();
+    } catch (error) {
+      showToast(`Could not preview the queue: ${error.message}`, true);
+    }
+  }
+
+  const QUEUE_CHAT_DEFAULT_HINT =
+    "Pick an existing chat name, or leave it empty to use whichever chat is open when the task runs (open a new chat in the app first).";
+
+  function updateQueueAttachmentsLabel() {
+    const label = $("queue-attachments-label");
+    if (!label) return;
+    const files = Array.isArray(ui.queueEditAttachments)
+      ? ui.queueEditAttachments
+      : [];
+    if (!files.length) {
+      label.textContent = "No images or files attached to this task.";
+      return;
+    }
+    const names = files.slice(0, 4).map((path) => basename(path));
+    const more = files.length > 4 ? ` +${files.length - 4} more` : "";
+    label.textContent = `${files.length} attached: ${names.join(", ")}${more}`;
+  }
+
+  function openQueueForm(job = null) {
+    const form = $("queue-form");
+    if (!form || !ui.config) return;
+    const editing = Boolean(job && job.id);
+    const terminal = (ui.config.app_target || "claude") === "terminal";
+    $("queue-edit-id").value = editing ? job.id : "";
+    const formTitle = $("queue-form-title");
+    if (formTitle) formTitle.textContent = editing ? "Edit task" : "New task";
+    const chatHint = $("queue-chat-hint");
+    if (chatHint) chatHint.textContent = QUEUE_CHAT_DEFAULT_HINT;
+    $("queue-name").value = editing ? job.name || "" : "";
+    const defaultProvider = currentProvider();
+    $("queue-provider").value = editing
+      ? String(job.provider || "claude")
+      : ["claude", "chatgpt", "terminal"].includes(defaultProvider)
+        ? defaultProvider
+        : "claude";
+    $("queue-chat").value = editing
+      ? job.chat_name || ""
+      : terminal
+        ? ui.config.terminal_tab || ""
+        : ui.config.chat_name || "";
+    $("queue-chat-id").value = editing ? job.chat_id || "" : "";
+    $("queue-scheduling").value = editing
+      ? job.scheduling_policy || "when_ready"
+      : "when_ready";
+    $("queue-completion").value = editing
+      ? job.completion_policy || "after_submit"
+      : "after_submit";
+    $("queue-max-cont").value = String(
+      editing ? job.max_continuations ?? 1 : ui.config.queue_max_continuations ?? 1,
+    );
+    $("queue-max-retries").value = String(
+      editing ? job.max_retries ?? 3 : ui.config.queue_max_retries ?? 3,
+    );
+    $("queue-auto-cont").checked = Boolean(editing && job.auto_continuation);
+    $("queue-enabled").checked = true;
+    $("queue-enabled").disabled = editing;
+    $("queue-prompt").value = editing ? job.prompt || "" : "";
+    $("queue-cont-prompt").value = editing ? job.continuation_prompt || "" : "";
+    ui.queueEditAttachments =
+      editing && Array.isArray(job.attachments) ? job.attachments.slice() : [];
+    updateQueueAttachmentsLabel();
+    refreshMarkdownPreview($("queue-prompt"), true);
+    refreshMarkdownPreview($("queue-cont-prompt"), true);
+    form.hidden = false;
+    ui.queueFormOpen = true;
+    const toggle = $("queue-add-toggle");
+    if (toggle) {
+      toggle.textContent = "Close form";
+      toggle.setAttribute("aria-expanded", "true");
+    }
+    $("queue-save").textContent = editing ? "Save changes" : "Create task";
+    form.scrollIntoView({ block: "nearest" });
+    $("queue-name").focus();
+  }
+
+  function closeQueueForm() {
+    const form = $("queue-form");
+    if (form) form.hidden = true;
+    ui.queueFormOpen = false;
+    ui.queueEditAttachments = [];
+    const toggle = $("queue-add-toggle");
+    if (toggle) {
+      toggle.textContent = "New";
+      toggle.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  async function editQueueJob(jobId) {
+    try {
+      const result = await api(
+        `/api/queue/job?job_id=${encodeURIComponent(jobId)}`,
+      );
+      if (!result || !result.job) throw new Error("Job not found");
+      openQueueForm(result.job);
+    } catch (error) {
+      showToast(`Could not load the job: ${error.message}`, true);
+    }
+  }
+
+  async function submitQueueForm(event) {
+    if (event) event.preventDefault();
+    if (!ui.config) return;
+    const id = $("queue-edit-id").value.trim();
+    const maxCont = Number.parseInt($("queue-max-cont").value, 10);
+    const maxRetries = Number.parseInt($("queue-max-retries").value, 10);
+    const payload = {
+      action: id ? "update" : "add",
+      name: $("queue-name").value.trim(),
+      provider: $("queue-provider").value,
+      chat_name: $("queue-chat").value.trim(),
+      chat_id: $("queue-chat-id").value.trim(),
+      prompt: $("queue-prompt").value.trim(),
+      continuation_prompt: $("queue-cont-prompt").value.trim(),
+      attachments: ui.queueEditAttachments.slice(),
+      scheduling_policy: $("queue-scheduling").value,
+      completion_policy: $("queue-completion").value,
+      auto_continuation: $("queue-auto-cont").checked,
+      max_continuations: Number.isFinite(maxCont) ? maxCont : 1,
+      max_retries: Number.isFinite(maxRetries) ? maxRetries : 3,
+    };
+    if (id) {
+      payload.job_id = id;
+    } else {
+      payload.enabled = $("queue-enabled").checked;
+    }
+    try {
+      const result = await api("/api/queue/action", {
+        method: "POST",
+        body: payload,
+      });
+      if (result && result.queue) ui.queue = normalizeQueue(result.queue);
+      closeQueueForm();
+      renderQueue();
+      showToast(id ? "Task updated." : "Task added to the tray.");
+    } catch (error) {
+      showToast(`Could not save the task: ${error.message}`, true);
+    }
+  }
+
+  function addQueueAttachmentPaths(paths) {
+    if (!Array.isArray(paths)) return;
+    const existing = new Set(ui.queueEditAttachments);
+    paths.forEach((path) => {
+      if (typeof path === "string" && path && !existing.has(path)) {
+        existing.add(path);
+        ui.queueEditAttachments.push(path);
+      }
+    });
+    updateQueueAttachmentsLabel();
+  }
+
+  function useCurrentAttachmentsForQueue() {
+    const attachments = Array.isArray(ui.config && ui.config.attachments)
+      ? ui.config.attachments
+      : [];
+    addQueueAttachmentPaths(attachments);
+  }
+
+  function useCurrentChatForQueue() {
+    $("queue-chat").value = "";
+    $("queue-chat-id").value = "";
+    const hint = $("queue-chat-hint");
+    if (hint) {
+      hint.textContent =
+        "Destination cleared: this task uses whichever chat is open when it runs. Open a new chat in the app first to target it.";
+    }
+    $("queue-chat").focus();
+  }
+
+  async function pickQueueImages() {
+    if (!invoke) {
+      showToast("Image picking is available in the desktop app.");
+      return;
+    }
+    try {
+      const paths = await invoke("pick_images");
+      if (!Array.isArray(paths) || !paths.length) return;
+      addQueueAttachmentPaths(paths);
+    } catch (error) {
+      showToast(`Could not open the image picker: ${error.message}`, true);
+    }
+  }
+
+  async function pickQueueFiles() {
+    if (!invoke) {
+      showToast("File picking is available in the desktop app.");
+      return;
+    }
+    try {
+      const paths = await invoke("pick_files");
+      if (!Array.isArray(paths) || !paths.length) return;
+      addQueueAttachmentPaths(paths);
+    } catch (error) {
+      showToast(`Could not open the file picker: ${error.message}`, true);
+    }
+  }
+
+  /* -------------------------------------------------------------------------
+     Stage C: guarded permission assistant
+  ------------------------------------------------------------------------- */
+
+  const PERMISSION_STATE_LABELS = {
+    off: "Off",
+    watching: "Watching",
+    paused: "Paused",
+  };
+
+  const PERMISSION_OUTCOME_LABELS = {
+    approved: "Approved",
+    would_approve: "Would approve (preview)",
+    ask_user: "Asked you",
+    blocked: "Blocked",
+    paused: "Paused",
+    off: "Off",
+    stopped: "Stopped",
+  };
+
+  function normalizePermission(permission) {
+    const source =
+      permission && typeof permission === "object" ? permission : {};
+    const target =
+      source.target && typeof source.target === "object"
+        ? source.target
+        : null;
+    return {
+      state: String(source.state || "off"),
+      paused_by: String(source.paused_by || ""),
+      enabled: Boolean(source.enabled),
+      emergency_paused: Boolean(source.emergency_paused),
+      global_paused: Boolean(source.global_paused),
+      preview_only: source.preview_only !== false,
+      watching: Boolean(source.watching),
+      target,
+      target_confirmed: Boolean(source.target_confirmed),
+      watched_app: String(source.watched_app || ""),
+      watched_window: String(source.watched_window || ""),
+      watched_project: String(source.watched_project || ""),
+      last_decision:
+        source.last_decision && typeof source.last_decision === "object"
+          ? source.last_decision
+          : null,
+      last_observed:
+        source.last_observed && typeof source.last_observed === "object"
+          ? source.last_observed
+          : null,
+      profiles: Array.isArray(source.profiles) ? source.profiles.slice() : [],
+      history: Array.isArray(source.history) ? source.history.slice() : [],
+    };
+  }
+
+  function permissionDecisionText(decision) {
+    if (!decision) return "—";
+    const outcome =
+      PERMISSION_OUTCOME_LABELS[decision.outcome] || titleCase(decision.outcome || "");
+    const category = permissionCategoryLabel(decision.category);
+    const reason = String(decision.reason || "").trim();
+    const time = decision.at ? ` · ${formatQueueTime(decision.at)}` : "";
+    return `${outcome} · ${category}${reason ? ` · ${reason}` : ""}${time}`;
+  }
+
+  function permissionCategoryLabel(value) {
+    const key = String(value || "unknown");
+    return titleCase(key);
+  }
+
+  function renderPermissionAssistant() {
+    const card = $("permission-card");
+    if (!card) return;
+    const permission = normalizePermission(ui.permission);
+    const previewOnly = Boolean(
+      ui.config && ui.config.permission_assistant_preview_only !== false,
+    );
+    const previewBox = $("permission-preview-only");
+    if (previewBox) previewBox.checked = previewOnly;
+
+    const pill = $("permission-state-pill");
+    if (pill) {
+      const state = permission.state || "off";
+      pill.textContent = PERMISSION_STATE_LABELS[state] || titleCase(state);
+      pill.className = `task-status ${
+        state === "watching"
+          ? "is-active"
+          : state === "paused"
+            ? "is-paused"
+            : "task-status-idle"
+      }`;
+    }
+
+    const toggle = $("permission-toggle");
+    if (toggle) {
+      setSwitch(toggle, permission.enabled);
+      toggle.title = permission.enabled
+        ? "Turn the permission assistant off."
+        : "Turn the permission assistant on for the confirmed target window.";
+    }
+
+    const summary = $("permission-summary");
+    if (summary) {
+      let text = "Off by default. Only explicit, low-risk, allowlisted prompts can be approved.";
+      if (permission.state === "watching") {
+        text = previewOnly
+          ? "Watching in preview-only mode — permission prompts are identified, never clicked."
+          : "Watching the confirmed window. Only exact allowlisted low-risk prompts can be approved.";
+      } else if (permission.state === "paused") {
+        text =
+          permission.paused_by === "global_kill_switch"
+            ? "Paused by the global kill switch. It stays off after resuming until you turn it on again."
+            : "Emergency paused. Confirm the target and turn it on explicitly to resume.";
+      } else if (permission.target_confirmed) {
+        text =
+          "Target confirmed. Turn the toggle on to start watching that exact window.";
+      }
+      summary.textContent = text;
+    }
+
+    const watching = $("permission-watching");
+    if (watching) {
+      const active = permission.state === "watching";
+      watching.hidden = !active;
+      if (active) {
+        const app = queueProviderLabel(permission.watched_app);
+        const project = permission.watched_project
+          ? ` · project ${permission.watched_project}`
+          : "";
+        $("permission-watching-text").textContent = `Watching ${app} — ${
+          permission.watched_window || "confirmed window"
+        }${project}${previewOnly ? " (preview only)" : ""}`;
+      }
+    }
+
+    $("permission-watched-app").textContent = permission.watched_app
+      ? queueProviderLabel(permission.watched_app)
+      : "—";
+    $("permission-watched-window").textContent =
+      permission.watched_window || "—";
+    $("permission-watched-project").textContent =
+      permission.watched_project || "—";
+    $("permission-last-decision").textContent = permissionDecisionText(
+      permission.last_decision,
+    );
+
+    const projectInput = $("permission-project");
+    if (
+      projectInput &&
+      document.activeElement !== projectInput &&
+      permission.watched_project &&
+      !projectInput.value.trim()
+    ) {
+      projectInput.value = permission.watched_project;
+    }
+
+    renderPermissionObserved(permission);
+    renderPermissionRules(permission);
+    renderPermissionHistory(permission);
+  }
+
+  function renderPermissionObserved(permission) {
+    const panel = $("permission-observed");
+    if (!panel) return;
+    const observed = permission.last_observed;
+    if (!observed || !observed.app) {
+      panel.hidden = true;
+      ui.lastPermissionObservedKey = "";
+      return;
+    }
+    panel.hidden = false;
+    const key = JSON.stringify(observed);
+    if (key === ui.lastPermissionObservedKey) return;
+    ui.lastPermissionObservedKey = key;
+    const buttons = Array.isArray(observed.buttons)
+      ? observed.buttons.slice()
+      : [];
+    $("permission-observed-meta").textContent = `${
+      queueProviderLabel(observed.app)
+    } · ${observed.project || "no project"} · ${formatQueueTime(
+      observed.at,
+    )}`;
+    $("permission-observed-text").textContent =
+      observed.prompt_label || "(empty prompt label)";
+    const select = $("permission-rule-button");
+    const previous = select.value;
+    select.innerHTML = "";
+    if (!buttons.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "No buttons observed";
+      select.appendChild(option);
+    } else {
+      buttons.forEach((label) => {
+        const option = document.createElement("option");
+        option.value = label;
+        option.textContent = label;
+        select.appendChild(option);
+      });
+      if (buttons.includes(previous)) select.value = previous;
+    }
+    $("permission-add-rule").disabled = !buttons.length;
+    const fingerprint = String(observed.fingerprint || "");
+    $("permission-observed-fingerprint").textContent = fingerprint
+      ? `Dialog fingerprint ${fingerprint.slice(0, 16)}… · rule matches this exact layout, prompt text, and button.`
+      : "No dialog fingerprint available.";
+  }
+
+  function flattenPermissionRules(permission) {
+    const rows = [];
+    (permission.profiles || []).forEach((profile) => {
+      if (!profile || !Array.isArray(profile.rules)) return;
+      profile.rules.forEach((rule) => {
+        if (!rule) return;
+        rows.push({
+          ...rule,
+          app: profile.app || rule.app || "",
+          project: profile.project || rule.project || "",
+        });
+      });
+    });
+    return rows;
+  }
+
+  function renderPermissionRules(permission) {
+    const list = $("permission-rules");
+    if (!list) return;
+    const rules = flattenPermissionRules(permission);
+    const key = JSON.stringify(rules);
+    if (key === ui.lastPermissionRulesKey) return;
+    ui.lastPermissionRulesKey = key;
+    list.innerHTML = "";
+    if (!rules.length) {
+      const empty = document.createElement("div");
+      empty.className = "permission-empty";
+      empty.textContent =
+        "No allowlist rules. Every permission prompt asks you until you add an explicit narrow rule.";
+      list.appendChild(empty);
+      return;
+    }
+    rules.forEach((rule) => {
+      const row = document.createElement("article");
+      row.className = "permission-item";
+      const head = document.createElement("div");
+      head.className = "permission-item-head";
+      const title = document.createElement("strong");
+      title.textContent = `${queueProviderLabel(rule.app)} · ${
+        rule.project || "no project"
+      }`;
+      const meta = document.createElement("span");
+      meta.className = "muted-note";
+      meta.textContent = `Rule ${shortHash(rule.id)} · ${
+        rule.created_at ? formatQueueTime(rule.created_at) : ""
+      }`;
+      head.append(title, meta);
+      const body = document.createElement("p");
+      body.className = "permission-item-body";
+      body.textContent = `Allow “${rule.operation_label || ""}” → click “${
+        rule.button_label || ""
+      }” (low-risk read-only only)`;
+      const actions = document.createElement("div");
+      actions.className = "permission-item-actions";
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "btn btn-danger-soft btn-tiny";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () =>
+        revokePermissionRule(rule.id, title.textContent),
+      );
+      actions.appendChild(revoke);
+      row.append(head, body, actions);
+      list.appendChild(row);
+    });
+  }
+
+  function renderPermissionHistory(permission) {
+    const list = $("permission-history");
+    if (!list) return;
+    const history = Array.isArray(permission.history)
+      ? permission.history.slice().reverse()
+      : [];
+    const key = JSON.stringify(history);
+    if (key === ui.lastPermissionHistoryKey) return;
+    ui.lastPermissionHistoryKey = key;
+    list.innerHTML = "";
+    if (!history.length) {
+      const empty = document.createElement("div");
+      empty.className = "permission-empty";
+      empty.textContent = "No approval decisions recorded yet.";
+      list.appendChild(empty);
+      return;
+    }
+    history.slice(0, 60).forEach((entry) => {
+      if (!entry) return;
+      const row = document.createElement("div");
+      row.className = "permission-history-row";
+      const outcome =
+        PERMISSION_OUTCOME_LABELS[entry.outcome] ||
+        titleCase(entry.outcome || "");
+      const parts = [
+        formatQueueTime(entry.at),
+        queueProviderLabel(entry.app),
+        entry.project || "no project",
+        permissionCategoryLabel(entry.category),
+        outcome,
+        entry.matched_rule ? `rule ${shortHash(entry.matched_rule)}` : "",
+        entry.reason || "",
+      ].filter(Boolean);
+      row.textContent = parts.join(" · ");
+      list.appendChild(row);
+    });
+  }
+
+  async function permissionAction(action, payload = {}) {
+    const result = await api("/api/permission/action", {
+      method: "POST",
+      body: { action, ...payload },
+    });
+    if (result && result.permission) {
+      ui.permission = normalizePermission(result.permission);
+      renderPermissionAssistant();
+    }
+    return result;
+  }
+
+  async function scanPermissionTargets() {
+    try {
+      const result = await permissionAction("targets");
+      const targets = Array.isArray(result && result.targets)
+        ? result.targets
+        : [];
+      ui.permissionTargets = targets;
+      const select = $("permission-target-window");
+      const previous = select.value;
+      select.innerHTML = "";
+      if (!targets.length) {
+        const option = document.createElement("option");
+        option.value = "";
+        option.textContent = "No verified windows found";
+        select.appendChild(option);
+        showToast("No verified Claude, ChatGPT, or terminal windows found.", true);
+        return;
+      }
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Select a verified window…";
+      select.appendChild(placeholder);
+      targets.forEach((target) => {
+        const option = document.createElement("option");
+        option.value = `${target.app}:${target.window_handle}`;
+        option.dataset.app = target.app || "";
+        option.dataset.windowHandle = String(target.window_handle || "");
+        option.textContent = `${queueProviderLabel(target.app)} — ${
+          target.title || "Untitled"
+        } (${target.process_name || "verified"})`;
+        select.appendChild(option);
+      });
+      if (Array.from(select.options).some((opt) => opt.value === previous)) {
+        select.value = previous;
+      }
+      showToast(`Found ${targets.length} verified window${targets.length === 1 ? "" : "s"}.`);
+    } catch (error) {
+      showToast(`Could not scan windows: ${error.message}`, true);
+    }
+  }
+
+  async function confirmPermissionTarget() {
+    const select = $("permission-target-window");
+    const selected = select.options[select.selectedIndex];
+    const project = $("permission-project").value.trim();
+    if (!selected || !selected.value) {
+      showToast("Scan and select a verified target window first.", true);
+      return;
+    }
+    if (!project) {
+      showToast("Enter a project/workspace scope for the allowlist.", true);
+      $("permission-project").focus();
+      return;
+    }
+    try {
+      await permissionAction("confirm_target", {
+        app: selected.dataset.app,
+        window_handle: Number(selected.dataset.windowHandle),
+        project,
+      });
+      showToast(
+        "Target window confirmed. Turn the Permission assistant toggle on to start watching.",
+      );
+    } catch (error) {
+      showToast(`Could not confirm the target: ${error.message}`, true);
+    }
+  }
+
+  async function togglePermissionAssistant(enabled) {
+    const toggle = $("permission-toggle");
+    const permission = normalizePermission(ui.permission);
+    if (enabled && !permission.target_confirmed) {
+      setSwitch(toggle, false);
+      showToast("Confirm a verified target window first.", true);
+      return;
+    }
+    try {
+      await permissionAction("enable", { enabled });
+      if (enabled) {
+        const previewOnly = Boolean(
+          ui.config && ui.config.permission_assistant_preview_only !== false,
+        );
+        showToast(
+          previewOnly
+            ? "Permission assistant watching in preview-only mode (never clicks)."
+            : "Permission assistant watching the confirmed window.",
+        );
+      } else {
+        showToast("Permission assistant turned off.");
+      }
+    } catch (error) {
+      setSwitch(toggle, !enabled);
+      showToast(`Could not change the permission assistant: ${error.message}`, true);
+    }
+  }
+
+  async function emergencyPausePermission() {
+    try {
+      await permissionAction("emergency_pause");
+      showToast("Permission assistant emergency paused.");
+    } catch (error) {
+      showToast(`Could not pause the permission assistant: ${error.message}`, true);
+    }
+  }
+
+  async function clearPermissionTarget() {
+    if (
+      !window.confirm(
+        "Clear the confirmed permission assistant target and stop watching?",
+      )
+    ) {
+      return;
+    }
+    try {
+      await permissionAction("clear_target");
+      showToast("Permission assistant target cleared.");
+    } catch (error) {
+      showToast(`Could not clear the target: ${error.message}`, true);
+    }
+  }
+
+  async function addPermissionRuleFromObserved() {
+    const permission = normalizePermission(ui.permission);
+    const observed = permission.last_observed;
+    if (!observed || !observed.app) {
+      showToast("Observe a permission prompt before adding a rule.", true);
+      return;
+    }
+    const buttonLabel = $("permission-rule-button").value;
+    if (!buttonLabel) {
+      showToast("Select the exact button label to allow.", true);
+      return;
+    }
+    const operationLabel = String(observed.prompt_label || "").trim();
+    if (!operationLabel) {
+      showToast("The observed prompt has no readable label.", true);
+      return;
+    }
+    const summary = `Allow “${truncate(operationLabel, 120)}” with button “${buttonLabel}” for ${
+      queueProviderLabel(observed.app)
+    } · ${observed.project || "no project"}?`;
+    if (!window.confirm(summary)) return;
+    try {
+      await permissionAction("add_rule", {
+        app: observed.app,
+        project: observed.project || "",
+        operation_label: operationLabel,
+        button_label: buttonLabel,
+        dialog_fingerprint: observed.fingerprint || "",
+      });
+      showToast("Narrow allowlist rule added.");
+    } catch (error) {
+      showToast(`Could not add the rule: ${error.message}`, true);
+    }
+  }
+
+  async function revokePermissionRule(ruleId, label) {
+    if (!ruleId) return;
+    if (!window.confirm(`Revoke allowlist rule for ${label || "this scope"}?`)) {
+      return;
+    }
+    try {
+      await permissionAction("revoke_rule", { rule_id: ruleId });
+      showToast("Allowlist rule revoked.");
+    } catch (error) {
+      showToast(`Could not revoke the rule: ${error.message}`, true);
+    }
+  }
+
+  async function clearPermissionHistory() {
+    if (!window.confirm("Clear the permission assistant approval history?")) {
+      return;
+    }
+    try {
+      await permissionAction("clear_history");
+      showToast("Permission approval history cleared.");
+    } catch (error) {
+      showToast(`Could not clear the history: ${error.message}`, true);
+    }
   }
 
   function renderActivity() {
@@ -691,6 +3179,7 @@
     const label = $("countdown");
     const caption = $("countdown-caption");
     const state = ui.state || {};
+    const paused = Boolean(ui.config && ui.config.automation_paused);
     if (state.state === "disabled") {
       label.textContent = "Paused";
       label.className = "countdown is-quiet text-gray";
@@ -701,6 +3190,12 @@
       label.textContent = "—";
       label.className = "countdown is-quiet";
       caption.textContent = "starting";
+      return;
+    }
+    if (paused || state.state === "paused") {
+      label.textContent = "Paused";
+      label.className = "countdown is-quiet text-red";
+      caption.textContent = "automation paused";
       return;
     }
 
@@ -715,21 +3210,40 @@
     if (!target) {
       label.textContent = "—";
       const quietTone =
-        state.state === "error"
+        state.state === "error" ||
+        state.state === "needs_review" ||
+        state.state === "unverified"
           ? "text-red"
-          : state.state === "not_found" || state.state === "not_ready"
+          : state.state === "not_found" ||
+              state.state === "not_ready" ||
+              state.state === "paused"
             ? "text-gray"
-            : "";
+            : state.state === "possible_limit"
+              ? "text-orange"
+              : state.state === "ready" || state.state === "complete"
+                ? "text-green"
+                : "";
       label.className = `countdown is-quiet ${quietTone}`;
       const captions = {
         idle: "no active limit",
-        sent: "message sent",
+        sent: "message submitted",
+        submitted_unconfirmed: "submission unverified",
         sending: "sending now",
         not_found: "waiting for the app",
         not_ready: "waiting for the app",
         error: "needs attention",
-        deferred: "waiting for you",
+        deferred: "waiting",
         starting: "starting",
+        paused: "automation paused",
+        possible_limit: "possible limit — verify manually",
+        needs_review: "needs your review",
+        unverified: "window identity unverified",
+        ready: "ready to send",
+        responding: "agent responding",
+        waiting_for_response: "agent responding",
+        complete: "complete",
+        cancelled: "cancelled",
+        stopped: "stopped",
       };
       caption.textContent = captions[state.state] || "no active limit";
       return;
@@ -751,6 +3265,27 @@
       : `${pad(minutes)}:${pad(seconds)}`;
     label.className = "countdown";
     caption.textContent = retrying ? "retrying after reset" : "until reset";
+  }
+
+  function scheduleCountdown() {
+    if (ui.countdownTimer) {
+      clearTimeout(ui.countdownTimer);
+      ui.countdownTimer = null;
+    }
+    if (document.visibilityState !== "visible") return;
+    if (!ui.bootstrapDone || !ui.state) return;
+    const paused = Boolean(ui.config && ui.config.automation_paused);
+    if (paused) return;
+    const state = ui.state;
+    const active =
+      Boolean(state.reset_at || state.retry_at) ||
+      ["waiting", "sending", "starting", "possible_limit"].includes(state.state);
+    if (!active) return;
+    ui.countdownTimer = setTimeout(() => {
+      ui.countdownTimer = null;
+      tickCountdown();
+      scheduleCountdown();
+    }, 1000);
   }
 
   function parseDate(value) {
@@ -936,6 +3471,36 @@
     }
   }
 
+  function applyAttachmentResult(result) {
+    if (!ui.config || !result) return;
+    if (Array.isArray(result.attachments)) {
+      ui.config.attachments = result.attachments.slice();
+    }
+    if (Array.isArray(result.metadata)) {
+      ui.attachmentMetadata = result.metadata.slice();
+    }
+    if (result.provider) {
+      const provider = result.provider.provider || currentProvider();
+      ui.providerCapabilities = {
+        ...(ui.providerCapabilities || {}),
+        [provider]: result.provider,
+      };
+    }
+    if (Array.isArray(result.metadata) || result.provider) {
+      renderProviderNote();
+    }
+    renderAttachments(true);
+  }
+
+  function attachmentProblemText(result) {
+    const errors = Array.isArray(result.errors) ? result.errors : [];
+    if (!errors.length) return "";
+    return errors
+      .slice(0, 3)
+      .map((item) => `${item.name || "File"}: ${item.reason || "not accepted"}`)
+      .join(" ");
+  }
+
   async function addPaths(paths) {
     if (!Array.isArray(paths) || !paths.length) return;
     try {
@@ -943,35 +3508,42 @@
         method: "POST",
         body: { action: "add", paths },
       });
-      if (result.attachments) {
-        ui.config.attachments = result.attachments;
-        renderAttachments(true);
-      }
+      applyAttachmentResult(result);
+      const problems = attachmentProblemText(result);
       if (result.message) {
-        $("attachment-hint").textContent = result.message;
-        $("attachment-hint").className = result.added
+        $("attachment-hint").textContent = problems
+          ? `${result.message} ${problems}`
+          : result.message;
+        $("attachment-hint").className = result.added && !problems
           ? "muted-note text-green"
-          : "muted-note text-orange";
+          : result.added
+            ? "muted-note text-orange"
+            : "muted-note text-orange";
         if (result.added) showToast(result.message);
+        else if (problems) showToast(problems, true);
+      } else if (problems) {
+        $("attachment-hint").textContent = problems;
+        $("attachment-hint").className = "muted-note text-orange";
+        showToast(problems, true);
       } else {
-        $("attachment-hint").textContent = "No new images added.";
+        $("attachment-hint").textContent = "No new attachments added.";
         $("attachment-hint").className = "muted-note text-orange";
       }
     } catch (error) {
-      showToast(`Could not add images: ${error.message}`, true);
+      showToast(`Could not add attachments: ${error.message}`, true);
     }
   }
 
-  async function pickImages() {
+  async function pickFiles() {
     if (!invoke) {
-      showToast("Image picking is available in the desktop app.");
+      showToast("File picking is available in the desktop app.");
       return;
     }
     try {
-      const paths = await invoke("pick_images");
+      const paths = await invoke("pick_files");
       if (Array.isArray(paths) && paths.length) await addPaths(paths);
     } catch (error) {
-      showToast(`Could not open the image picker: ${error.message}`, true);
+      showToast(`Could not open the file picker: ${error.message}`, true);
     }
   }
 
@@ -981,10 +3553,7 @@
         method: "POST",
         body: { action: "paste" },
       });
-      if (result.attachments) {
-        ui.config.attachments = result.attachments;
-        renderAttachments(true);
-      }
+      applyAttachmentResult(result);
       const text = result.message || "No image found on the clipboard.";
       $("attachment-hint").textContent = text;
       $("attachment-hint").className = result.added
@@ -1001,13 +3570,12 @@
         method: "POST",
         body: { action: "remove", path },
       });
-      if (result.attachments) {
-        ui.config.attachments = result.attachments;
-        renderAttachments(true);
-      }
-      $("attachment-hint").textContent = "Image removed.";
+      applyAttachmentResult(result);
+      releaseThumbnail(path);
+      $("attachment-hint").textContent = "Attachment removed.";
+      $("attachment-hint").className = "muted-note";
     } catch (error) {
-      showToast(`Could not remove the image: ${error.message}`, true);
+      showToast(`Could not remove the attachment: ${error.message}`, true);
     }
   }
 
@@ -1066,18 +3634,29 @@
     if (!invoke || ui.startupSynced) return;
     ui.startupSynced = true;
     try {
-      const enabled = await invoke("startup_enabled");
-      if (config.start_with_windows && !enabled) {
+      const enabled = Boolean(await invoke("startup_enabled"));
+      const wanted = Boolean(config.start_with_windows);
+      if (wanted && !enabled) {
         const ok = await invoke("set_startup", { enabled: true });
         if (!ok) {
-          ui.config.start_with_windows = false;
+          config.start_with_windows = false;
+          if (ui.config) ui.config.start_with_windows = false;
           setSwitch($("startup-switch"), false);
+          await saveConfig({ start_with_windows: false }, { silent: true });
+        } else {
+          setSwitch($("startup-switch"), true);
         }
-      } else if (!config.start_with_windows && enabled) {
-        // The shortcut exists but the config was reset or migrated.
-        config.start_with_windows = true;
-        await saveConfig({ start_with_windows: true }, { silent: true });
-        setSwitch($("startup-switch"), true);
+      } else if (!wanted && enabled) {
+        // Config is the source of truth: a stale native autostart entry left
+        // behind by a reset or migration is disabled, never re-enabled.
+        try {
+          await invoke("set_startup", { enabled: false });
+        } catch (error) {
+          console.warn("Could not disable stale startup entry", error);
+        }
+        setSwitch($("startup-switch"), false);
+      } else {
+        setSwitch($("startup-switch"), wanted);
       }
     } catch (error) {
       console.warn("Could not read the startup setting", error);
@@ -1163,6 +3742,9 @@
     bindSwitch("light-switch", (value) =>
       applyTheme(value ? "light" : "dark", true),
     );
+    bindSwitch("terminal-paths-switch", (value) =>
+      saveConfig({ terminal_include_file_paths: value }),
+    );
 
     document.querySelectorAll("[data-target]").forEach((button) => {
       button.addEventListener("click", async () => {
@@ -1184,6 +3766,86 @@
     });
 
     $("send-now").addEventListener("click", sendNow);
+    $("check-status").addEventListener("click", checkStatus);
+    $("pause-automation").addEventListener("click", () => {
+      setAutomationPaused(!(ui.config && ui.config.automation_paused));
+    });
+    $("paused-resume").addEventListener("click", () => setAutomationPaused(false));
+    $("task-action-pause").addEventListener("click", () => taskAction("pause"));
+    $("task-action-takeover").addEventListener("click", () => taskAction("takeover"));
+    $("task-action-complete").addEventListener("click", () => taskAction("mark_complete"));
+    $("task-action-cancel").addEventListener("click", () => taskAction("cancel"));
+    $("task-action-resume").addEventListener("click", () => taskAction("resume_reviewed"));
+    bindSwitch("queue-auto-advance-switch", (value) =>
+      saveConfig({ queue_auto_advance: value }),
+    );
+    bindSwitch("queue-dry-mode-switch", (value) =>
+      saveConfig({ dry_run: value }),
+    );
+    $("queue-order").addEventListener("change", (event) => {
+      saveConfig({
+        queue_order:
+          event.target.value === "eligible_first"
+            ? "eligible_first"
+            : "sequential",
+      });
+    });
+    $("queue-add-toggle").addEventListener("click", () => {
+      if (ui.queueFormOpen) closeQueueForm();
+      else openQueueForm(null);
+    });
+    $("queue-cancel-edit").addEventListener("click", closeQueueForm);
+    $("queue-form").addEventListener("submit", submitQueueForm);
+    $("queue-dry-run").addEventListener("click", previewQueue);
+    $("queue-use-current-chat").addEventListener("click", useCurrentChatForQueue);
+    $("queue-pick-images").addEventListener("click", pickQueueImages);
+    $("queue-pick-files").addEventListener("click", pickQueueFiles);
+    $("queue-attach-current").addEventListener(
+      "click",
+      useCurrentAttachmentsForQueue,
+    );
+    $("queue-clear-attachments").addEventListener("click", () => {
+      ui.queueEditAttachments = [];
+      updateQueueAttachmentsLabel();
+    });
+    $("permission-toggle").addEventListener("click", () => {
+      const toggle = $("permission-toggle");
+      const next = !isSwitchOn(toggle);
+      setSwitch(toggle, next);
+      togglePermissionAssistant(next);
+    });
+    $("permission-emergency").addEventListener(
+      "click",
+      emergencyPausePermission,
+    );
+    $("permission-refresh-targets").addEventListener(
+      "click",
+      scanPermissionTargets,
+    );
+    $("permission-confirm-target").addEventListener(
+      "click",
+      confirmPermissionTarget,
+    );
+    $("permission-clear-target").addEventListener(
+      "click",
+      clearPermissionTarget,
+    );
+    $("permission-preview-only").addEventListener("change", (event) => {
+      saveConfig({ permission_assistant_preview_only: Boolean(event.target.checked) });
+    });
+    $("permission-add-rule").addEventListener(
+      "click",
+      addPermissionRuleFromObserved,
+    );
+    $("permission-clear-history").addEventListener(
+      "click",
+      clearPermissionHistory,
+    );
+    $("verify-chat").addEventListener("click", verifyChat);
+    $("identity-confirm").addEventListener("click", confirmIdentity);
+    $("update-check").addEventListener("click", checkForUpdates);
+    $("update-install").addEventListener("click", startUpdate);
+    $("update-install-card").addEventListener("click", startUpdate);
 
     $("message-box").addEventListener("input", () => {
       $("message-box").dataset.dirty = "1";
@@ -1196,6 +3858,7 @@
       if (!value) return;
       $("message-box").value = value;
       $("message-box").dataset.dirty = "0";
+      refreshMarkdownPreview($("message-box"), true);
       saveConfig({ message: value }, { silent: true });
       showMessageSaved("Preset loaded", "accent", 1400);
       event.target.value = "";
@@ -1277,7 +3940,64 @@
     $("terminal-ready-input").addEventListener("keydown", submitOnEnter);
 
     $("paste-images").addEventListener("click", pasteImages);
-    $("add-images").addEventListener("click", pickImages);
+    $("add-images").addEventListener("click", pickFiles);
+
+    $("attachments-files-input").addEventListener("change", async () => {
+      const input = $("attachments-files-input");
+      const value = Number.parseInt(input.value, 10);
+      if (!Number.isFinite(value) || value < 1 || value > 20) {
+        input.value = String((ui.config && ui.config.attachments_max_files) || 8);
+        showToast("Attachment limit must be 1–20 files.", true);
+        return;
+      }
+      await saveConfig({ attachments_max_files: value });
+    });
+    $("attachments-files-input").addEventListener("keydown", submitOnEnter);
+    $("attachments-mb-input").addEventListener("change", async () => {
+      const input = $("attachments-mb-input");
+      const value = Number.parseInt(input.value, 10);
+      if (!Number.isFinite(value) || value < 1 || value > 100) {
+        input.value = String((ui.config && ui.config.attachments_max_file_mb) || 25);
+        showToast("Maximum attachment size must be 1–100 MB.", true);
+        return;
+      }
+      await saveConfig({ attachments_max_file_mb: value });
+    });
+    $("attachments-mb-input").addEventListener("keydown", submitOnEnter);
+
+    const dropZone = $("attachment-drop");
+    if (dropZone) {
+      const clearDrag = () => dropZone.classList.remove("is-dragover");
+      ["dragenter", "dragover"].forEach((eventName) => {
+        dropZone.addEventListener(eventName, (event) => {
+          event.preventDefault();
+          dropZone.classList.add("is-dragover");
+        });
+      });
+      ["dragleave", "dragend", "drop"].forEach((eventName) => {
+        dropZone.addEventListener(eventName, clearDrag);
+      });
+      dropZone.addEventListener("drop", async (event) => {
+        event.preventDefault();
+        clearDrag();
+        const files = event.dataTransfer && event.dataTransfer.files;
+        const paths = [];
+        if (files && files.length) {
+          for (const file of files) {
+            if (file && typeof file.path === "string" && file.path) {
+              paths.push(file.path);
+            }
+          }
+        }
+        if (paths.length) {
+          await addPaths(paths);
+        } else if (invoke) {
+          await pickFiles();
+        } else {
+          showToast("Dropped files need the desktop app to read their paths.", true);
+        }
+      });
+    }
 
     $("clear-activity").addEventListener("click", () => {
       ui.activity = [];
@@ -1378,10 +4098,10 @@
     const dialog = $("license-dialog");
     const body = $("license-body");
     try {
-      const response = await fetch(
-        `${ui.apiBase}/api/license${ui.token ? `?token=${encodeURIComponent(ui.token)}` : ""}`,
-        { cache: "no-store" },
-      );
+      const response = await fetch(`${ui.apiBase}/api/license`, {
+        headers: authHeaders(),
+        cache: "no-store",
+      });
       body.textContent = response.ok
         ? await response.text()
         : "The license text could not be loaded.";
@@ -1391,6 +4111,180 @@
     dialog.showModal();
     body.scrollTop = 0;
     body.focus();
+  }
+
+  /* -------------------------------------------------------------------------
+     Updates
+  ------------------------------------------------------------------------- */
+
+  function versionLabel(value) {
+    const text = String(value || "").trim();
+    if (!text) return "";
+    return text.startsWith("v") ? text : `v${text}`;
+  }
+
+  function renderUpdate() {
+    const state = ui.update || {};
+    const current = versionLabel(state.current_version || ui.version);
+    const latest = versionLabel(state.latest_version);
+    const installing = ui.updateInstalling;
+    const downloading = ui.updateBusy || state.status === "downloading";
+    const checking = ui.updateChecking || state.status === "checking";
+    const ready = Boolean(state.downloaded) && !downloading && !installing;
+    const available = Boolean(state.available && state.latest_version);
+    const error = String(state.error || "");
+
+    if ($("update-current")) $("update-current").textContent = current || "—";
+    if ($("update-latest")) $("update-latest").textContent = latest || "—";
+
+    let status = "Updates are checked automatically.";
+    let isError = false;
+    if (checking) {
+      status = "Checking for updates…";
+    } else if (installing) {
+      status = `Installing ${latest}… The app will close and restart when the installer finishes.`;
+    } else if (downloading) {
+      status = `Downloading ${latest} and verifying its SHA-256 digest…`;
+    } else if (available) {
+      if (error) {
+        status = `Update ${latest} is available, but the last attempt failed: ${error}`;
+        isError = true;
+      } else if (ready) {
+        status = `${latest} is downloaded and verified. The app will close, install it, and restart.`;
+      } else {
+        status = `${latest} is available. You have ${current || "an older version"}.`;
+      }
+    } else if (state.status === "up_to_date") {
+      status = `You're on the latest version (${current || "unknown"}).`;
+    } else if (state.status === "error") {
+      status = error
+        ? `Couldn't check for updates: ${error}`
+        : "Couldn't check for updates.";
+      isError = true;
+    }
+
+    const statusNode = $("update-status");
+    if (statusNode) {
+      statusNode.textContent = status;
+      statusNode.classList.toggle("is-error", isError);
+    }
+
+    const banner = $("update-banner");
+    if (banner) banner.hidden = !available;
+    if (available) {
+      if ($("update-banner-version")) {
+        $("update-banner-version").textContent = latest;
+      }
+      if ($("update-banner-message")) {
+        let message;
+        if (installing) {
+          message = "Installing the update now. The app will restart when it finishes.";
+        } else if (downloading) {
+          message = "Downloading and verifying the installer…";
+        } else if (error) {
+          message = `You have ${current}. Last attempt failed: ${error}`;
+        } else if (ready) {
+          message = `Downloaded and verified. You have ${current}.`;
+        } else {
+          message = `You have ${current}. Downloads are verified before they install.`;
+        }
+        $("update-banner-message").textContent = message;
+      }
+    }
+
+    const installLabel = installing
+      ? "Installing…"
+      : downloading
+        ? "Downloading…"
+        : ready
+          ? `Install ${latest}`
+          : `Update to ${latest}`;
+    for (const id of ["update-install", "update-install-card"]) {
+      const button = $(id);
+      if (!button) continue;
+      button.hidden = !available;
+      button.textContent = installLabel;
+      button.disabled = !available || installing || downloading || checking;
+    }
+    const check = $("update-check");
+    if (check) {
+      check.disabled = checking || downloading || installing;
+      check.textContent = checking ? "Checking…" : "Check for updates";
+    }
+  }
+
+  async function checkForUpdates() {
+    if (ui.updateChecking || ui.updateBusy || ui.updateInstalling) return;
+    ui.updateChecking = true;
+    renderUpdate();
+    try {
+      const result = await api("/api/update/check", { method: "POST", body: {} });
+      if (result && result.update) ui.update = result.update;
+    } catch (error) {
+      showToast(`Could not check for updates: ${error.message}`, true);
+    } finally {
+      ui.updateChecking = false;
+      renderUpdate();
+    }
+  }
+
+  async function startUpdate() {
+    if (ui.updateBusy || ui.updateChecking || ui.updateInstalling) return;
+    const state = ui.update || {};
+    if (!state.available || !state.latest_version) return;
+    if (state.downloaded) {
+      await installUpdate();
+      return;
+    }
+    ui.updateBusy = true;
+    ui.update = { ...state, status: "downloading", error: "" };
+    renderUpdate();
+    let next = null;
+    try {
+      const result = await api("/api/update/download", {
+        method: "POST",
+        body: {},
+      });
+      next = result && result.update ? result.update : null;
+      if (!result || !result.ok || !next || !next.downloaded) {
+        ui.update = next || { ...state, status: "available" };
+        showToast(
+          (next && next.error) || "The update could not be downloaded.",
+          true,
+        );
+        return;
+      }
+      ui.update = next;
+    } catch (error) {
+      ui.update = { ...(ui.update || state), status: "available" };
+      showToast(`The update could not be downloaded: ${error.message}`, true);
+      return;
+    } finally {
+      ui.updateBusy = false;
+      renderUpdate();
+    }
+    if (next && next.downloaded) await installUpdate();
+  }
+
+  async function installUpdate() {
+    const state = ui.update || {};
+    if (!state.downloaded || ui.updateInstalling) return;
+    if (!invoke) {
+      showToast("Update downloaded. Installing is available in the desktop app.");
+      return;
+    }
+    ui.updateInstalling = true;
+    renderUpdate();
+    try {
+      await invoke("install_update");
+      showToast("Installing update. The app will restart when it finishes.");
+    } catch (error) {
+      ui.updateInstalling = false;
+      renderUpdate();
+      const message =
+        error && error.message ? error.message : String(error || "");
+      showToast(message || "Could not start the update installer.", true);
+    }
   }
 
   function showToast(message, isError = false) {

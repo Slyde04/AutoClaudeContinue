@@ -4,7 +4,11 @@ import unittest
 from datetime import datetime
 
 from autoclaude_continue.chatgpt_uia import _with_reset_context
-from autoclaude_continue.claude_uia import TextNode, _choose_limit_text
+from autoclaude_continue.claude_uia import (
+    TextNode,
+    _choose_limit_text,
+    _recent_possible_limit,
+)
 from autoclaude_continue.rate_limit import limit_info
 
 
@@ -78,6 +82,34 @@ class SidePopupDetectionTests(unittest.TestCase):
         text = _choose_limit_text(nodes, False, WINDOW, {})
 
         self.assertEqual(text, "Message limit reached.")
+
+
+class RecentMentionWindowTests(unittest.TestCase):
+    def test_possible_mention_only_scans_the_recent_window(self):
+        now = datetime(2026, 12, 28, 12, 0)
+        old = TextNode(
+            "My API said rate limit exceeded when I tested it", 0, 0, 100, 20
+        )
+        neutral = [
+            TextNode(f"Status line {index}", 0, index, 100, index + 10)
+            for index in range(150)
+        ]
+
+        self.assertIsNone(_recent_possible_limit([old, *neutral], now))
+
+        recent = _recent_possible_limit(
+            [
+                old,
+                *neutral,
+                TextNode("It said rate limit exceeded again", 0, 200, 100, 220),
+            ],
+            now,
+        )
+        self.assertIsNotNone(recent)
+        assert recent is not None
+        self.assertTrue(recent.possible)
+        self.assertIsNone(recent.info)
+        self.assertEqual(recent.source, "transcript")
 
 
 class ChatGPTBannerTests(unittest.TestCase):

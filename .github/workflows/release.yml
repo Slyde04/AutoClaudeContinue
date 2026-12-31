@@ -1,9 +1,12 @@
 name: Build and publish Windows release
 
 "on":
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and publish (for example v1.6.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -14,37 +17,61 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag }}
           fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
 
-      - name: Install build dependencies
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python build dependencies
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
-      - name: Build portable app
+      - name: Build app, installer, and portable zip
         shell: pwsh
-        run: ./build-legacy.ps1
+        run: ./build.ps1
 
-      - name: Package release assets
+      - name: Package and publish release
         shell: pwsh
-        run: |
-          $version = $env:GITHUB_REF_NAME.Substring(1)
-          $portableZip = "dist/AutoClaudeContinue-$version-windows-x64.zip"
-          $sourceZip = "dist/AutoClaudeContinue-$version-source.zip"
-          Compress-Archive -Path "dist/AutoClaudeContinue/*" -DestinationPath $portableZip -CompressionLevel Optimal
-          git archive --format=zip --prefix="AutoClaudeContinue-$version-source/" --output=$sourceZip $env:GITHUB_REF_NAME
-          $notes = @"
-          **Windows portable app:** Extract the complete Windows ZIP and run `AutoClaudeContinue.exe`. Keep the `_internal` folder beside it.
-
-          **Source code:** The second ZIP contains the tagged source tree.
-
-          Licensed for noncommercial use only. See `LICENSE` in the source ZIP.
-          "@
-          gh release create $env:GITHUB_REF_NAME $portableZip $sourceZip --title "AutoClaudeContinue $version" --notes $notes
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:TAG.Trim()
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "The release tag must look like v1.6.0"
+          }
+          $version = $tag.Substring(1)
+          $installer = "src-tauri/target/release/bundle/nsis/AutoClaudeContinue_${version}_x64-setup.exe"
+          $portable = "dist/AutoClaudeContinue-${version}-portable.zip"
+          $portableZip = "dist/AutoClaudeContinue-${version}-windows-x64.zip"
+          $sourceZip = "dist/AutoClaudeContinue-${version}-source.zip"
+          foreach ($file in @($installer, $portable)) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              throw "The build did not produce $file"
+            }
+          }
+          Copy-Item -LiteralPath $portable -Destination $portableZip -Force
+          git archive --format=zip --prefix="AutoClaudeContinue-${version}-source/" --output=$sourceZip $tag
+          if ($LASTEXITCODE -ne 0) { throw "Could not archive the tagged source" }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title "AutoClaudeContinue $version" --notes-file RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) { throw "Could not update the release notes" }
+            gh release upload $tag $installer $portableZip $sourceZip --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Could not upload the release assets" }
+          } else {
+            gh release create $tag $installer $portableZip $sourceZip --verify-tag --title "AutoClaudeContinue $version" --notes-file RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) { throw "Could not create the release" }
+          }

@@ -537,25 +537,29 @@ class PostSendLimitTests(unittest.TestCase):
 
 
 class ProbeHarness(Harness):
+    """Stub harness used to prove startup/open events never send anything."""
+
     def __init__(self, config: Config) -> None:
         super().__init__(None)
         self.store = FakeStore(config)
-        self._probe_pending = True
-        self._claude_open = False
-        self._dev_mode_seen = False
         self.scans: list[_ScanResult] = []
-        self.probes: list[str] = []
+        self.send_calls: list[str] = []
         self.pending_handled = 0
-        self.idle = 0
+        self.idle: list[tuple[str, str]] = []
 
     def _scan_all(self, config):
         return self.scans
 
     def _emit_idle(self, scans, config) -> None:
-        self.idle += 1
+        for item in scans:
+            self.idle.append((item.adapter.key, item.snapshot.chat_title))
+        super()._emit_idle(scans, config)
 
-    def _send_continue(self, adapter, window, config) -> None:
-        self.probes.append(adapter.key)
+    def _send_continue(self, *args, **kwargs) -> None:
+        self.send_calls.append("send")
+
+    def _send_now(self, config) -> None:
+        self.send_calls.append("send_now")
 
     def _handle_pending_send(self, config) -> None:
         self.pending_handled += 1
@@ -568,6 +572,8 @@ def _claude_scan() -> _ScanResult:
 
 
 class DeveloperModeProbeTests(unittest.TestCase):
+    """Stage A 2.1: no unsolicited startup/open probe may ever submit."""
+
     def config(self, **changes) -> Config:
         values = {
             "detection_enabled": True,
@@ -578,61 +584,65 @@ class DeveloperModeProbeTests(unittest.TestCase):
         values.update(changes)
         return Config(**values)
 
-    def test_startup_waits_without_stealing_focus_before_claude_opens(self):
+    def test_startup_does_not_send_before_or_after_claude_opens(self):
         harness = ProbeHarness(self.config())
         harness._tick()
-        self.assertTrue(harness._probe_pending)
-        self.assertFalse(harness._claude_open)
-        self.assertEqual(harness.probes, [])
-        self.assertLessEqual(harness._next_timeout, 20.0)
-
-    def test_startup_probe_sends_once_when_claude_is_ready(self):
-        harness = ProbeHarness(self.config())
+        self.assertEqual(harness.send_calls, [])
         harness.scans = [_claude_scan()]
         harness._tick()
-        self.assertEqual(harness.probes, ["claude"])
-        self.assertFalse(harness._probe_pending)
-        self.assertTrue(harness._claude_open)
+        self.assertEqual(harness.send_calls, [])
+        self.assertEqual(harness.idle, [("claude", "Chat")])
 
-    def test_closing_and_reopening_claude_rearms_the_probe(self):
+    def test_closing_and_reopening_claude_never_sends(self):
         harness = ProbeHarness(self.config())
         harness.scans = [_claude_scan()]
         harness._tick()
         harness.scans = []
         harness._tick()
-        self.assertFalse(harness._probe_pending)
-        self.assertFalse(harness._claude_open)
         harness.scans = [_claude_scan()]
         harness._tick()
-        self.assertEqual(harness.probes, ["claude", "claude"])
+        self.assertEqual(harness.send_calls, [])
 
-    def test_disabled_developer_mode_never_uses_a_probe(self):
+    def test_disabled_developer_mode_never_sends_either(self):
         harness = ProbeHarness(self.config(claude_dev_mode=False))
         harness.scans = [_claude_scan()]
         harness._tick()
-        self.assertEqual(harness.probes, [])
-        self.assertTrue(harness._probe_pending)
+        self.assertEqual(harness.send_calls, [])
+        self.assertEqual(len(harness.idle), 1)
 
-    def test_a_pending_continuation_send_wins_over_the_probe(self):
+    def test_a_pending_continuation_still_wins_without_a_probe(self):
         harness = ProbeHarness(self.config())
         harness._pending_adapter = FakeAdapter(None)
         harness._send_retry_at = datetime.now() + timedelta(hours=1)
         harness.scans = [_claude_scan()]
         harness._tick()
-        self.assertEqual(harness.probes, [])
+        self.assertEqual(harness.send_calls, [])
         self.assertEqual(harness.pending_handled, 1)
-        self.assertTrue(harness._probe_pending)
 
-    def test_enabling_developer_mode_rearms_the_probe(self):
+    def test_enabling_developer_mode_never_sends(self):
         harness = ProbeHarness(self.config(claude_dev_mode=False))
-        harness._probe_pending = False
-        harness._claude_open = True
         harness.scans = [_claude_scan()]
         harness.commands.put(("config_changed", {}))
         harness.store.update(claude_dev_mode=True)
         harness._process_commands()
         harness._tick()
-        self.assertEqual(harness.probes, ["claude"])
+        self.assertEqual(harness.send_calls, [])
+
+    def test_idle_state_reports_limit_status_unknown_without_probing(self):
+        harness = ProbeHarness(self.config(claude_dev_mode=True))
+        emitted: list[dict] = []
+
+        def capture(state, title, detail, **kwargs):
+            emitted.append({"state": state, "title": title, "detail": detail})
+
+        harness._emit_state = capture  # type: ignore[method-assign]
+        harness._emit_idle([_claude_scan()], self.config())
+        self.assertEqual(len(emitted), 1)
+        self.assertIn(
+            "Limit status unknown until a send is attempted",
+            emitted[0]["detail"],
+        )
+        self.assertNotIn("probe", emitted[0]["detail"].lower())
 
 
 class LimitActiveTests(unittest.TestCase):

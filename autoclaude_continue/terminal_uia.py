@@ -18,6 +18,7 @@ Two continuation modes are supported:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -44,7 +45,19 @@ from .input_safety import (
     release_modifiers,
     set_clipboard_text,
 )
-from .rate_limit import LimitInfo, limit_info, looks_like_limit, parse_reset_time
+from .attachments import build_terminal_message
+from .process_info import (
+    is_window_identity_confirmed,
+    is_window_minimized,
+    window_process_name,
+)
+from .rate_limit import (
+    LimitInfo,
+    assess_limit,
+    limit_info,
+    looks_like_limit,
+    parse_reset_time,
+)
 
 log = logging.getLogger(__name__)
 
@@ -168,6 +181,12 @@ def find_window(
     return candidates[0][1]
 
 
+def find_candidate_window(config=None) -> auto.Control | None:
+    """Terminal windows are user-selected; identity is labelled in the snapshot."""
+
+    return find_window(config)
+
+
 def terminal_windows(config=None) -> list[auto.Control]:
     """Return every matching terminal window (used by the live tests)."""
 
@@ -223,10 +242,74 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
     now = now or datetime.now()
     rect = get_window_rect(window)
     text = _read_terminal_text(window)
-    lines = _recent_lines(text)
+    lines = _active_lines(text)
     limit_text = _choose_limit_text(lines)
     info = _limit_info_for_text(limit_text, now) if limit_text else None
+    assessment = assess_limit(limit_text, now=now, source="terminal_error") if limit_text else None
+    possible = None
+    if info is not None and assessment is not None and assessment.info is None:
+        from .rate_limit import LimitAssessment
+
+        assessment = LimitAssessment(
+            info=info,
+            possible=False,
+            confidence=info.confidence,
+            source="terminal_error",
+            matched_rule=info.matched_rule,
+        )
+    elif info is None and limit_text:
+        from .rate_limit import LimitAssessment
+
+        possible = LimitAssessment(
+            info=None,
+            possible=True,
+            confidence=0.4,
+            source="transcript",
+            rejected_reason="terminal output was not a scoped error",
+        )
     processing = _looks_processing(lines)
+    active_text = "\n".join(lines)
+    fingerprint = hashlib.sha256(
+        active_text[-4000:].encode("utf-8", errors="replace")
+    ).hexdigest()[:16]
+
+    try:
+        hwnd = int(window.NativeWindowHandle or 0)
+    except Exception:
+        hwnd = 0
+    identity_checked = False
+    identity_verified = False
+    identity_reason = ""
+    minimized = False
+    if hwnd:
+        identity_checked = True
+        try:
+            minimized = bool(is_window_minimized(hwnd))
+        except Exception:
+            minimized = False
+        confirmed = is_window_identity_confirmed(hwnd)
+        process = window_process_name(hwnd)
+        terminal_processes = {
+            "windowsterminal.exe",
+            "openconsole.exe",
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "conhost.exe",
+            "mintty.exe",
+            "wezterm-gui.exe",
+            "alacritty.exe",
+        }
+        if confirmed:
+            identity_verified = True
+            identity_reason = "confirmed by user"
+        elif process in terminal_processes:
+            identity_verified = True
+            identity_reason = "verified"
+        elif not process:
+            identity_reason = "unverified process identity"
+        else:
+            identity_reason = f"owned by {process}, not a known terminal"
 
     return UiSnapshot(
         tree_ready=True,
@@ -240,6 +323,14 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
         button_rects={},
         processing=processing,
         raw_text=text[-16000:],
+        limit_assessment=assessment,
+        possible_limit=possible,
+        limit_source=info.source if info else "",
+        conversation_fingerprint=fingerprint,
+        identity_verified=identity_verified,
+        identity_reason=identity_reason,
+        identity_checked=identity_checked,
+        minimized=minimized,
     )
 
 
@@ -309,6 +400,24 @@ def _clean_line(line: str) -> str:
     return re.sub(r"\s+", " ", line).strip()
 
 
+def _active_lines(text: str, limit: int = 32) -> list[str]:
+    """Return the current agent/status tail, not the whole scrollback.
+
+    When a shell prompt is visible the region after the most recent prompt is
+    the only output that belongs to the current command.  Otherwise the last
+    ``limit`` non-empty lines are used.
+    """
+
+    lines = _recent_lines(text, limit=120)
+    if not lines:
+        return []
+    for index in range(len(lines) - 1, -1, -1):
+        if _SHELL_PROMPT_RE.match(_clean_line(lines[index])):
+            tail = lines[index + 1 :]
+            return tail[-limit:] if tail else []
+    return lines[-limit:]
+
+
 def _looks_like_terminal_limit(text: str) -> bool:
     if not text:
         return False
@@ -355,11 +464,28 @@ def _limit_info_for_text(text: str, now: datetime) -> LimitInfo | None:
 
     if not text:
         return None
-    info = limit_info(text, now)
+    assessment = assess_limit(text, now=now, source="terminal_error")
+    if assessment.info is not None:
+        return assessment.info
+    info = limit_info(text, now, source="terminal_error")
     if info is not None:
         return info
     reset_at = parse_reset_time(text, now)
-    return LimitInfo(raw=text, reset_at=reset_at, estimated=reset_at is None)
+    rule = "terminal-429"
+    if _LIMIT_QUOTA_RE.search(text):
+        rule = "terminal-quota"
+    elif _LIMIT_RATE_RE.search(text):
+        rule = "terminal-rate-limit"
+    elif _TOO_MANY_RE.search(text):
+        rule = "terminal-too-many-requests"
+    return LimitInfo(
+        raw=text,
+        reset_at=reset_at,
+        estimated=reset_at is None,
+        source="terminal_error",
+        confidence=0.85,
+        matched_rule=rule,
+    )
 
 
 def _looks_processing(lines: list[str]) -> bool:
@@ -476,8 +602,17 @@ def send_message(
     with a warning instead of failing the send forever.
     """
 
+    message = (message or "").strip() or "continue"
+    include_paths = bool(
+        config is not None
+        and getattr(config, "terminal_include_file_paths", False)
+    )
     if attachments:
-        log.info("Terminal targets do not accept image attachments; ignoring %d", len(attachments))
+        message, error = build_terminal_message(
+            message, attachments, include_paths
+        )
+        if error:
+            return SendResult(False, error)
 
     snapshot = scan_window(window)
     if snapshot.limit is not None:
@@ -496,7 +631,6 @@ def send_message(
             processing=True,
         )
 
-    message = (message or "").strip() or "continue"
     session_id = ""
     timeout = 12.0
     if config is not None:

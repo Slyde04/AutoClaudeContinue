@@ -8,6 +8,7 @@ and a fallback where practical.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import logging
 import re
 import time
@@ -25,9 +26,15 @@ from .input_safety import (
     release_modifiers,
     set_clipboard_text,
 )
-from .process_info import window_belongs_to
+from .process_info import (
+    is_window_identity_confirmed,
+    is_window_minimized as _is_window_minimized,
+    window_belongs_to,
+    window_identity as identity_for_window,
+)
 from .rate_limit import (
     LimitInfo,
+    assess_limit,
     limit_info,
     limit_is_active,
     looks_like_limit,
@@ -229,6 +236,19 @@ class UiSnapshot:
     # structured accessibility tree.  Keeping it on the snapshot lets the
     # automator and diagnostics share one read.
     raw_text: str = ""
+    # Confidence-scored evidence for the detected limit, plus ambiguous
+    # "possible limit" candidates that must never drive automatic sending.
+    limit_assessment: LimitAssessment | None = None
+    possible_limit: LimitAssessment | None = None
+    limit_source: str = ""
+    # In-memory only: used for intervention detection; never logged/persisted.
+    composer_text: str = ""
+    conversation_fingerprint: str = ""
+    chat_id: str = ""
+    identity_verified: bool = False
+    identity_reason: str = ""
+    identity_checked: bool = False
+    minimized: bool = False
 
 
 @dataclass
@@ -259,9 +279,7 @@ class SendResult:
 # ---------------------------------------------------------------------------
 
 
-def find_window() -> auto.Control | None:
-    """Find the Claude Desktop top-level window."""
-
+def _candidate_windows() -> list[auto.Control]:
     candidates: list[tuple[int, auto.Control]] = []
     try:
         root = auto.GetRootControl()
@@ -277,10 +295,6 @@ def find_window() -> auto.Control | None:
                 hwnd = int(window.NativeWindowHandle or 0)
                 if not hwnd or not _user32.IsWindow(hwnd):
                     continue
-                # Browsers use the same Chromium window class, and a tab can
-                # easily be titled "Claude ...".  Only accept the desktop app.
-                if not window_belongs_to(hwnd, "claude.exe"):
-                    continue
                 rect = get_window_rect(window)
                 area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
                 if window.IsOffscreen:
@@ -290,12 +304,40 @@ def find_window() -> auto.Control | None:
                 continue
     except Exception:
         log.debug("Window enumeration failed", exc_info=True)
-        return None
-
-    if not candidates:
-        return None
+        return []
     candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+    return [window for _area, window in candidates]
+
+
+def find_candidate_window() -> auto.Control | None:
+    """Best app-shaped window regardless of process identity.
+
+    Used only for passive unverified-state reporting and for the explicit
+    user-triggered "Confirm identity" action.  Normal automation must use
+    :func:`find_window`.
+    """
+
+    windows = _candidate_windows()
+    return windows[0] if windows else None
+
+
+def find_window() -> auto.Control | None:
+    """Find the Claude Desktop top-level window."""
+
+    for window in _candidate_windows():
+        try:
+            hwnd = int(window.NativeWindowHandle or 0)
+            # Browsers use the same Chromium window class, and a tab can
+            # easily be titled "Claude ...".  Only accept the desktop app's
+            # own process, or a window the user explicitly confirmed for this
+            # session.
+            if window_belongs_to(hwnd, "claude.exe") or is_window_identity_confirmed(
+                hwnd
+            ):
+                return window
+        except Exception:
+            continue
+    return None
 
 
 def get_window_rect(window: auto.Control) -> tuple[int, int, int, int]:
@@ -484,6 +526,7 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
     text_nodes: list[TextNode] = []
     button_rects: dict[str, tuple[int, int, int, int]] = {}
     composer_present = False
+    composer_text = ""
     chat_title = ""
     doc_seen = False
     modal_from_button = False
@@ -506,6 +549,11 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
                     )
             if control_type == auto.ControlType.EditControl and name == COMPOSER_NAME:
                 composer_present = True
+                if not composer_text:
+                    try:
+                        composer_text = _composer_text(control)[:4000]
+                    except Exception:
+                        pass
             if control_type in (
                 auto.ControlType.ButtonControl,
                 auto.ControlType.HyperlinkControl,
@@ -574,7 +622,31 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
         # button's accessible name, and GetChildren() can omit it entirely.
         # A targeted UIA search still reaches it.
         limit_text = _direct_limit_text(window)
-    info = limit_info(limit_text, now) if limit_text else None
+    assessment = None
+    possible = None
+    if limit_text:
+        source = _limit_text_source(limit_text, text_nodes, modal_open, rect)
+        assessment = assess_limit(limit_text, now=now, source=source)
+    if (assessment is None or assessment.info is None) and not limit_text:
+        # Recent transcript/sidebar text can mention limits.  Report it as
+        # "possible" for manual verification, never as an actionable limit.
+        possible = _recent_possible_limit(text_nodes, now)
+    if assessment is not None and assessment.info is None and assessment.possible:
+        possible = assessment
+    info = assessment.info if assessment else None
+
+    fingerprint = _text_fingerprint(text_nodes)
+
+    try:
+        hwnd = int(window.NativeWindowHandle or 0)
+    except Exception:
+        hwnd = 0
+    identity = identity_for_window(hwnd, "claude.exe")
+    minimized = False
+    try:
+        minimized = bool(hwnd and _is_window_minimized(hwnd))
+    except Exception:
+        minimized = False
 
     return UiSnapshot(
         tree_ready=tree_ready,
@@ -587,7 +659,56 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
         text_nodes=text_nodes,
         button_rects=button_rects,
         processing=processing,
+        limit_assessment=assessment,
+        possible_limit=possible,
+        limit_source=assessment.source if assessment else "",
+        composer_text=composer_text,
+        conversation_fingerprint=fingerprint,
+        identity_verified=identity.allowed,
+        identity_reason=identity.reason,
+        identity_checked=True,
+        minimized=minimized,
     )
+
+
+def _limit_text_source(
+    limit_text: str,
+    nodes: list[TextNode],
+    modal_open: bool,
+    window_rect: tuple[int, int, int, int] = (0, 0, 0, 0),
+) -> str:
+    """Classify where the accepted limit banner was found."""
+
+    normalized = re.sub(r"\s+", " ", limit_text or "").strip().lower()
+    matching: list[TextNode] = []
+    for node in nodes:
+        name = re.sub(r"\s+", " ", node.name or "").strip().lower()
+        if not name:
+            continue
+        if name in normalized or normalized in name:
+            matching.append(node)
+    for node in matching:
+        if node.in_overlay:
+            return "overlay"
+    for node in matching:
+        if node.in_status_bar:
+            return "banner"
+    if modal_open:
+        return "modal"
+    left, top, right, bottom = window_rect
+    if bottom > top and matching:
+        threshold = top + int((bottom - top) * 0.45)
+        if any(node.center[1] >= threshold for node in matching):
+            return "banner"
+        # A strong phrase in the middle of the conversation is transcript text,
+        # not a provider limit banner.
+        return "transcript"
+    return "banner"
+
+
+def _text_fingerprint(nodes: list[TextNode]) -> str:
+    payload = "\x1f".join(node.name for node in nodes[-30:] if node.name)
+    return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 def _is_offscreen(control: auto.Control) -> bool:
@@ -803,6 +924,67 @@ def _row_limit_text(nodes: list[TextNode]) -> str | None:
     return best
 
 
+class _TextGroup:
+    """A compact cluster of nearby text spans with cached bounds."""
+
+    __slots__ = ("items", "x0", "y0", "x1", "y1")
+
+    def __init__(self, node: TextNode) -> None:
+        self.items: list[TextNode] = [node]
+        self.x0 = node.left
+        self.y0 = node.top
+        self.x1 = node.right
+        self.y1 = node.bottom
+
+    def accepts(self, node: TextNode) -> bool:
+        return (
+            node.top <= self.y1 + 36
+            and node.bottom >= self.y0 - 10
+            and node.left <= self.x1 + 90
+            and node.right >= self.x0 - 90
+        )
+
+    def add(self, node: TextNode) -> None:
+        self.items.append(node)
+        if node.left < self.x0:
+            self.x0 = node.left
+        if node.top < self.y0:
+            self.y0 = node.top
+        if node.right > self.x1:
+            self.x1 = node.right
+        if node.bottom > self.y1:
+            self.y1 = node.bottom
+
+
+_RECENT_MENTION_WINDOW = 120
+
+
+def _recent_possible_limit(
+    nodes: list[TextNode],
+    now: datetime,
+    window: int = _RECENT_MENTION_WINDOW,
+):
+    """Find a possible (never actionable) limit mention near the latest text.
+
+    This is untrusted evidence for manual verification only.  Scanning the
+    whole transcript on every tick is wasted work, so only the most recent
+    text nodes are considered.
+    """
+
+    checked = 0
+    for node in reversed(nodes):
+        if checked >= window:
+            break
+        if not node.name or node.in_status_bar or node.in_overlay:
+            continue
+        checked += 1
+        if looks_like_limit(node.name):
+            candidate = assess_limit(node.name, now=now, source="transcript")
+            if candidate.possible:
+                return candidate
+    return None
+
+
 def _grouped_limit_text(
     nodes: list[TextNode],
     window_rect: tuple[int, int, int, int],
@@ -823,45 +1005,37 @@ def _grouped_limit_text(
     if len(visible) < 2:
         return None
 
-    groups: list[list[TextNode]] = []
+    groups: list[_TextGroup] = []
     for node in sorted(visible, key=lambda item: (item.top, item.left)):
         placed = False
         for group in groups:
-            x0 = min(item.left for item in group)
-            y0 = min(item.top for item in group)
-            x1 = max(item.right for item in group)
-            y1 = max(item.bottom for item in group)
-            if (
-                node.top <= y1 + 36
-                and node.bottom >= y0 - 10
-                and node.left <= x1 + 90
-                and node.right >= x0 - 90
-            ):
-                group.append(node)
+            # Groups are created in non-decreasing top order, so once the
+            # group starts below this node no later group can overlap it.
+            if group.y0 > node.bottom + 10:
+                break
+            if group.accepts(node):
+                group.add(node)
                 placed = True
                 break
         if not placed:
-            groups.append([node])
+            groups.append(_TextGroup(node))
 
     best: str | None = None
     for group in groups:
-        if len(group) < 2:
+        if len(group.items) < 2:
             continue
-        x0 = min(item.left for item in group)
-        y0 = min(item.top for item in group)
-        x1 = max(item.right for item in group)
-        y1 = max(item.bottom for item in group)
+        x0, y0, x1, y1 = group.x0, group.y0, group.x1, group.y1
         # A pop is compact; a chat paragraph or a whole panel is not.
         if x1 - x0 > window_width * 0.72 or y1 - y0 > window_height * 0.32:
             continue
         if y1 - y0 > 280:
             continue
-        if any(len(item.name) > 400 for item in group):
+        if any(len(item.name) > 400 for item in group.items):
             continue
 
         texts: list[str] = []
         seen: set[str] = set()
-        for item in sorted(group, key=lambda node: (node.top, node.left)):
+        for item in sorted(group.items, key=lambda node: (node.top, node.left)):
             text = re.sub(r"\s+", " ", item.name).strip()
             if text and text not in seen:
                 seen.add(text)

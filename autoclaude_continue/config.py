@@ -26,9 +26,17 @@ def default_data_dir() -> Path:
     return Path.home() / "AppData" / "Roaming" / APP_NAME
 
 
+SCHEMA_VERSION = 2
+MAX_ATTACHMENT_FILES = 8
+MAX_ATTACHMENT_FILE_MB = 25
+MAX_ATTACHMENT_PATH_LENGTH = 1024
+
+
 @dataclass(frozen=True)
 class Config:
+    schema_version: int = SCHEMA_VERSION
     detection_enabled: bool = True
+    automation_paused: bool = False
     app_target: str = "claude"
     claude_dev_mode: bool = True
     theme: str = "dark"
@@ -42,6 +50,8 @@ class Config:
     message: str = "continue"
     saved_messages: tuple[str, ...] = ("continue",)
     attachments: tuple[str, ...] = ()
+    attachments_max_files: int = MAX_ATTACHMENT_FILES
+    attachments_max_file_mb: int = MAX_ATTACHMENT_FILE_MB
     preserve_drafts: bool = True
     defer_when_active: bool = True
     active_grace_seconds: int = 20
@@ -54,80 +64,171 @@ class Config:
     terminal_restore_command: str = DEFAULT_TERMINAL_RESTORE_COMMAND
     terminal_working_dir: str = ""
     terminal_ready_seconds: int = 12
+    terminal_include_file_paths: bool = False
+    # Stage B queue scheduler settings.  Defaults stay conservative and
+    # visible: no auto-advance, strict sequential order, live sending (not
+    # dry run), bounded retries/continuations, short post-reset recheck.
+    queue_auto_advance: bool = False
+    queue_order: str = "sequential"
+    dry_run: bool = False
+    post_reset_recheck_seconds: int = 15
+    queue_max_retries: int = 3
+    queue_max_continuations: int = 1
+    # Stage C permission assistant.  The enabled/watching state is runtime
+    # only and always starts OFF; only preview mode and allowlist data persist.
+    permission_assistant_preview_only: bool = True
 
     def validated(self) -> "Config":
-        poll = _clamp(int(self.poll_seconds), 60, 86400)
-        wake = _clamp(int(self.wake_early_seconds), 0, 300)
-        grace = _clamp(int(self.active_grace_seconds), 0, 3600)
-        message = (self.message or "").strip() or "continue"
-        chat = (self.chat_name or "").strip()
-        terminal_title = (self.terminal_title or "").strip()
-        terminal_tab = (self.terminal_tab or "").strip()
-        terminal_session_id = (self.terminal_session_id or "").strip()
+        poll = _clamp(_as_int(self.poll_seconds, 900), 60, 86400)
+        wake = _clamp(_as_int(self.wake_early_seconds, 10), 0, 300)
+        grace = _clamp(_as_int(self.active_grace_seconds, 20), 0, 3600)
+        max_files = _clamp(
+            _as_int(self.attachments_max_files, MAX_ATTACHMENT_FILES),
+            1,
+            MAX_ATTACHMENT_FILES,
+        )
+        max_mb = _clamp(
+            _as_int(self.attachments_max_file_mb, MAX_ATTACHMENT_FILE_MB),
+            1,
+            200,
+        )
+        message = _as_str(self.message, "continue").strip() or "continue"
+        chat = _as_str(self.chat_name, "").strip()
+        terminal_title = _as_str(self.terminal_title, "").strip()
+        terminal_tab = _as_str(self.terminal_tab, "").strip()
+        terminal_session_id = _as_str(self.terminal_session_id, "").strip()
         terminal_restore_command = (
-            self.terminal_restore_command or ""
-        ).strip() or DEFAULT_TERMINAL_RESTORE_COMMAND
-        terminal_working_dir = (self.terminal_working_dir or "").strip()
-        try:
-            terminal_ready_seconds = int(self.terminal_ready_seconds)
-        except (TypeError, ValueError):
-            terminal_ready_seconds = 12
-        terminal_ready_seconds = _clamp(terminal_ready_seconds, 3, 120)
-        target = (self.app_target or "claude").strip().lower()
+            _as_str(self.terminal_restore_command, "").strip()
+            or DEFAULT_TERMINAL_RESTORE_COMMAND
+        )
+        terminal_working_dir = _as_str(self.terminal_working_dir, "").strip()
+        terminal_ready_seconds = _clamp(
+            _as_int(self.terminal_ready_seconds, 12), 3, 120
+        )
+        post_reset_recheck = _clamp(
+            _as_int(self.post_reset_recheck_seconds, 15), 0, 300
+        )
+        queue_max_retries = _clamp(_as_int(self.queue_max_retries, 3), 0, 10)
+        queue_max_continuations = _clamp(
+            _as_int(self.queue_max_continuations, 1), 0, 20
+        )
+        queue_order = _as_str(self.queue_order, "sequential").strip().lower()
+        if queue_order not in ("sequential", "eligible_first"):
+            queue_order = "sequential"
+        target = _as_str(self.app_target, "claude").strip().lower()
         if target not in APP_TARGETS:
             target = "claude"
-        theme = (self.theme or "dark").strip().lower()
+        theme = _as_str(self.theme, "dark").strip().lower()
         if theme not in THEMES:
             theme = "dark"
-        try:
-            ui_scale = int(self.ui_scale)
-        except (TypeError, ValueError):
-            ui_scale = 100
+        ui_scale = _as_int(self.ui_scale, 100)
         if ui_scale not in UI_SCALES:
             ui_scale = 100
+        raw_saved = self.saved_messages
+        if not isinstance(raw_saved, (list, tuple)):
+            raw_saved = ()
         saved = tuple(
             dict.fromkeys(
-                item.strip() for item in (self.saved_messages or ()) if item and item.strip()
+                text.strip()
+                for text in (_as_str(item, "") for item in raw_saved)
+                if text.strip()
             )
         )
         if not saved:
             saved = ("continue",)
-        attachments = tuple(
-            dict.fromkeys(str(p) for p in (self.attachments or ()) if str(p).strip())
-        )
+        raw_attachments = self.attachments
+        if not isinstance(raw_attachments, (list, tuple)):
+            raw_attachments = ()
+        clean_attachments: list[str] = []
+        seen: set[str] = set()
+        for item in raw_attachments:
+            if not isinstance(item, str):
+                continue
+            text = item.strip()
+            if (
+                not text
+                or "\x00" in text
+                or len(text) > MAX_ATTACHMENT_PATH_LENGTH
+            ):
+                continue
+            if text in seen:
+                continue
+            seen.add(text)
+            clean_attachments.append(text)
+            if len(clean_attachments) >= max_files:
+                break
+        attachments = tuple(clean_attachments)
         return replace(
             self,
-            detection_enabled=bool(self.detection_enabled),
+            schema_version=SCHEMA_VERSION,
+            detection_enabled=_as_bool(self.detection_enabled, True),
+            automation_paused=_as_bool(self.automation_paused, False),
             app_target=target,
-            claude_dev_mode=bool(self.claude_dev_mode),
+            claude_dev_mode=_as_bool(self.claude_dev_mode, True),
             theme=theme,
             ui_scale=ui_scale,
             chat_name=chat,
             poll_seconds=poll,
             wake_early_seconds=wake,
-            start_with_windows=bool(self.start_with_windows),
-            minimize_to_tray=bool(self.minimize_to_tray),
-            launch_if_missing=bool(self.launch_if_missing),
+            start_with_windows=_as_bool(self.start_with_windows, False),
+            minimize_to_tray=_as_bool(self.minimize_to_tray, True),
+            launch_if_missing=_as_bool(self.launch_if_missing, False),
             message=message,
             saved_messages=saved,
             attachments=attachments,
-            preserve_drafts=bool(self.preserve_drafts),
-            defer_when_active=bool(self.defer_when_active),
+            attachments_max_files=max_files,
+            attachments_max_file_mb=max_mb,
+            preserve_drafts=_as_bool(self.preserve_drafts, True),
+            defer_when_active=_as_bool(self.defer_when_active, True),
             active_grace_seconds=grace,
-            pause_when_locked=bool(self.pause_when_locked),
-            claude_aumid=(self.claude_aumid or "").strip() or DEFAULT_AUMID,
-            chatgpt_aumid=(self.chatgpt_aumid or "").strip() or DEFAULT_CHATGPT_AUMID,
+            pause_when_locked=_as_bool(self.pause_when_locked, True),
+            claude_aumid=_as_str(self.claude_aumid, "").strip() or DEFAULT_AUMID,
+            chatgpt_aumid=_as_str(self.chatgpt_aumid, "").strip()
+            or DEFAULT_CHATGPT_AUMID,
             terminal_title=terminal_title,
             terminal_tab=terminal_tab,
             terminal_session_id=terminal_session_id,
             terminal_restore_command=terminal_restore_command,
             terminal_working_dir=terminal_working_dir,
             terminal_ready_seconds=terminal_ready_seconds,
+            terminal_include_file_paths=_as_bool(
+                self.terminal_include_file_paths, False
+            ),
+            queue_auto_advance=_as_bool(self.queue_auto_advance, False),
+            queue_order=queue_order,
+            dry_run=_as_bool(self.dry_run, False),
+            post_reset_recheck_seconds=post_reset_recheck,
+            queue_max_retries=queue_max_retries,
+            queue_max_continuations=queue_max_continuations,
+            permission_assistant_preview_only=_as_bool(
+                self.permission_assistant_preview_only, True
+            ),
         )
 
 
 def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(high, value))
+
+
+def _as_int(value, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _as_bool(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return default
+
+
+def _as_str(value, default: str) -> str:
+    return value if isinstance(value, str) else default
 
 
 def _prune_autosaved_presets(
@@ -210,7 +311,11 @@ class ConfigStore:
         for key in ("saved_messages", "attachments"):
             value = values.get(key)
             if isinstance(value, list):
-                values[key] = tuple(str(item) for item in value)
+                values[key] = tuple(
+                    item for item in value if isinstance(item, str)
+                )
+            elif value is not None and not isinstance(value, tuple):
+                values.pop(key, None)
         # Migrate the old single-message config.
         if "saved_messages" not in values and "message" in values:
             values["saved_messages"] = (str(values["message"]),)

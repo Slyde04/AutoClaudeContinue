@@ -333,6 +333,17 @@ fn set_startup(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
     manager.is_enabled().map_err(|error| error.to_string())
 }
 
+fn collect_picked_files(
+    files: Option<Vec<tauri_plugin_dialog::FilePath>>,
+) -> Vec<String> {
+    files
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|file| file.into_path().ok())
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
 #[tauri::command]
 async fn pick_images(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -345,14 +356,200 @@ async fn pick_images(app: tauri::AppHandle) -> Result<Vec<String>, String> {
 
     let files = tauri::async_runtime::spawn_blocking(move || receiver.recv().ok().flatten())
         .await
-        .map_err(|error| error.to_string())?
-        .unwrap_or_default();
+        .map_err(|error| error.to_string())?;
 
-    Ok(files
-        .into_iter()
-        .filter_map(|file| file.into_path().ok())
-        .map(|path| path.display().to_string())
-        .collect())
+    Ok(collect_picked_files(files))
+}
+
+const MAX_UPDATE_INSTALLER_BYTES: u64 = 150 * 1024 * 1024;
+const MAX_UPDATE_MANIFEST_BYTES: u64 = 16 * 1024;
+
+fn updates_dir() -> Result<PathBuf, String> {
+    let base = data_dir().ok_or_else(|| "The app data folder is not available.".to_string())?;
+    Ok(base.join("updates"))
+}
+
+fn valid_update_version(value: &str) -> Option<String> {
+    let parts: Vec<&str> = value.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let valid = parts.iter().all(|part| {
+        !part.is_empty()
+            && part.len() <= 6
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && part.parse::<u32>().is_ok()
+    });
+    valid.then(|| value.to_string())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn sha256_hex_file(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|_| "The downloaded update could not be read.".to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|_| "The downloaded update could not be read.".to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+struct VerifiedUpdate {
+    version: String,
+    path: PathBuf,
+}
+
+/// Re-verify the installer described by the backend's manifest.
+///
+/// The renderer never supplies a path or URL: the version and digest come
+/// from `<app data>/updates/verified_update.json`, the file name is rebuilt
+/// from the validated version, and the SHA-256 digest is checked again here
+/// immediately before the installer is launched.
+fn verify_update_installer(directory: &Path) -> Result<VerifiedUpdate, String> {
+    let manifest_path = directory.join("verified_update.json");
+    let metadata = std::fs::symlink_metadata(&manifest_path)
+        .map_err(|_| "No verified update is ready to install.".to_string())?;
+    if !metadata.file_type().is_file()
+        || metadata.len() == 0
+        || metadata.len() > MAX_UPDATE_MANIFEST_BYTES
+    {
+        return Err("No verified update is ready to install.".to_string());
+    }
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|_| "The verified update record could not be read.".to_string())?;
+    let manifest: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|_| "The verified update record is not valid.".to_string())?;
+    let raw_version = manifest
+        .get("version")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let version = valid_update_version(raw_version)
+        .ok_or_else(|| "The update version is not valid.".to_string())?;
+    let expected_name = format!("AutoClaudeContinue_{version}_x64-setup.exe");
+    let asset_name = manifest
+        .get("asset_name")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if asset_name != expected_name {
+        return Err("The verified update record does not match the installer.".to_string());
+    }
+    let digest = manifest
+        .get("asset_digest")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let digest_hex = digest
+        .strip_prefix("sha256:")
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| "The verified update has no valid SHA-256 digest.".to_string())?;
+    let asset_size = manifest
+        .get("asset_size")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let path = directory.join(&expected_name);
+    let file_metadata = std::fs::symlink_metadata(&path)
+        .map_err(|_| "The downloaded update is missing.".to_string())?;
+    if !file_metadata.file_type().is_file() {
+        return Err("The downloaded update is missing.".to_string());
+    }
+    let file_len = file_metadata.len();
+    if file_len == 0 || file_len > MAX_UPDATE_INSTALLER_BYTES || file_len != asset_size {
+        return Err("The downloaded update size is not valid.".to_string());
+    }
+    let actual = sha256_hex_file(&path)?;
+    if actual != digest_hex {
+        return Err("The downloaded update failed verification.".to_string());
+    }
+    Ok(VerifiedUpdate { version, path })
+}
+
+#[tauri::command]
+fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    let directory = updates_dir()?;
+    let verified = verify_update_installer(&directory)?;
+    stop_backend(&app);
+    let mut command = Command::new(&verified.path);
+    command
+        .arg("/S")
+        .arg("/R")
+        .arg("/UPDATE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if command.spawn().is_err() {
+        shell_log("Could not start the update installer");
+        let state = app.state::<AppState>();
+        if let Ok(child) = spawn_backend(state.port, &state.token) {
+            if let Ok(mut guard) = state.backend.lock() {
+                *guard = Some(child);
+            }
+        }
+        return Err("Could not start the update installer.".to_string());
+    }
+    shell_log(&format!(
+        "Started the installer for update v{}",
+        verified.version
+    ));
+    let state = app.state::<AppState>();
+    state.quitting.store(true, Ordering::SeqCst);
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        handle.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    // The backend re-validates every selected path (existence, extension,
+    // size, count, and canonical path matching) before accepting it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .add_filter(
+            "Supported files",
+            &[
+                "pdf", "docx", "txt", "md", "csv", "json", "xlsx", "py", "js", "ts", "tsx",
+                "jsx", "java", "c", "h", "cpp", "hpp", "cs", "go", "rs", "rb", "php", "html",
+                "css", "scss", "sh", "ps1", "sql", "yaml", "yml", "toml", "xml", "ini", "png",
+                "jpg", "jpeg", "webp", "gif", "bmp",
+            ],
+        )
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+        .add_filter("Documents", &["pdf", "docx", "txt", "md", "csv", "json", "xlsx"])
+        .add_filter("All files", &["*"])
+        .pick_files(move |files| {
+            let _ = sender.send(files);
+        });
+
+    let files = tauri::async_runtime::spawn_blocking(move || receiver.recv().ok().flatten())
+        .await
+        .map_err(|error| error.to_string())?;
+
+    Ok(collect_picked_files(files))
 }
 
 fn main() {
@@ -373,7 +570,9 @@ fn main() {
             set_window_theme,
             startup_enabled,
             set_startup,
-            pick_images
+            install_update,
+            pick_images,
+            pick_files
         ])
         .setup(|app| {
             remove_legacy_startup_shortcut();
@@ -499,5 +698,104 @@ fn main() {
             shell_log(&format!("Could not start the desktop shell: {error}"));
             eprintln!("Could not start the desktop shell: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex_encode(&Sha256::digest(bytes))
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acc-update-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_update(dir: &Path, version: &str, content: &[u8]) -> PathBuf {
+        let name = format!("AutoClaudeContinue_{version}_x64-setup.exe");
+        let path = dir.join(&name);
+        fs::write(&path, content).unwrap();
+        let manifest = serde_json::json!({
+            "version": version,
+            "asset_name": name,
+            "asset_size": content.len(),
+            "asset_digest": format!("sha256:{}", sha256_hex(content)),
+        });
+        fs::write(dir.join("verified_update.json"), manifest.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn validates_versions() {
+        assert_eq!(valid_update_version("1.9.0").as_deref(), Some("1.9.0"));
+        for bad in ["", "1.9", "1.9.0.1", "v1.9.0", "../1.9.0", "1.9.x", "1..0"] {
+            assert!(valid_update_version(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn verifies_matching_installer() {
+        let dir = temp_dir();
+        let path = write_update(&dir, "1.9.0", b"installer-bytes");
+        let verified = verify_update_installer(&dir).unwrap();
+        assert_eq!(verified.version, "1.9.0");
+        assert_eq!(verified.path, path);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_tampered_size_mismatch_or_missing_manifest() {
+        let dir = temp_dir();
+        let path = write_update(&dir, "1.9.0", b"installer-bytes");
+        fs::write(&path, b"installer-bytez").unwrap();
+        assert!(verify_update_installer(&dir).is_err());
+
+        let dir2 = temp_dir();
+        write_update(&dir2, "1.9.0", b"installer-bytes");
+        let manifest_path = dir2.join("verified_update.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest["asset_size"] = serde_json::json!(1);
+        fs::write(&manifest_path, manifest.to_string()).unwrap();
+        assert!(verify_update_installer(&dir2).is_err());
+
+        let dir3 = temp_dir();
+        assert!(verify_update_installer(&dir3).is_err());
+
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir2).unwrap();
+        fs::remove_dir_all(dir3).unwrap();
+    }
+
+    #[test]
+    fn rejects_unexpected_manifest_names() {
+        let dir = temp_dir();
+        write_update(&dir, "1.9.0", b"installer-bytes");
+        let manifest_path = dir.join("verified_update.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest["asset_name"] = serde_json::json!("other.exe");
+        fs::write(&manifest_path, manifest.to_string()).unwrap();
+        assert!(verify_update_installer(&dir).is_err());
+
+        manifest["asset_name"] = serde_json::json!("AutoClaudeContinue_1.9.0_x64-setup.exe");
+        manifest["version"] = serde_json::json!("../evil");
+        fs::write(&manifest_path, manifest.to_string()).unwrap();
+        assert!(verify_update_installer(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -9,6 +9,7 @@ keyboard and avoids stuck modifier keys.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -28,6 +29,7 @@ from .claude_uia import (
     _has_expand_collapse,
     _invoke_or_click,
     _near_composer_area,
+    _recent_possible_limit,
     _set_cursor,
     _walk,
     focus_window,
@@ -42,8 +44,14 @@ from .input_safety import (
     release_modifiers,
     set_clipboard_text,
 )
-from .process_info import window_belongs_to
+from .process_info import (
+    is_window_identity_confirmed,
+    is_window_minimized as _is_window_minimized,
+    window_belongs_to,
+    window_identity as identity_for_window,
+)
 from .rate_limit import (
+    assess_limit,
     limit_info,
     limit_is_active,
     looks_like_limit,
@@ -166,7 +174,7 @@ _TOOLBAR_EXCLUDED = {
 # ---------------------------------------------------------------------------
 
 
-def find_window() -> auto.Control | None:
+def _candidate_windows() -> list[auto.Control]:
     candidates: list[tuple[int, auto.Control]] = []
     try:
         root = auto.GetRootControl()
@@ -180,10 +188,6 @@ def find_window() -> auto.Control | None:
                 hwnd = int(window.NativeWindowHandle or 0)
                 if not hwnd:
                     continue
-                # A browser tab titled "ChatGPT ..." shares the Chromium
-                # window class; only accept the desktop app's own process.
-                if not window_belongs_to(hwnd, "chatgpt.exe"):
-                    continue
                 rect = get_window_rect(window)
                 area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
                 if window.IsOffscreen:
@@ -193,11 +197,32 @@ def find_window() -> auto.Control | None:
                 continue
     except Exception:
         log.debug("ChatGPT window enumeration failed", exc_info=True)
-        return None
-    if not candidates:
-        return None
+        return []
     candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+    return [window for _area, window in candidates]
+
+
+def find_candidate_window() -> auto.Control | None:
+    """Best app-shaped window regardless of process identity."""
+
+    windows = _candidate_windows()
+    return windows[0] if windows else None
+
+
+def find_window() -> auto.Control | None:
+    for window in _candidate_windows():
+        try:
+            hwnd = int(window.NativeWindowHandle or 0)
+            # A browser tab titled "ChatGPT ..." shares the Chromium window
+            # class; only accept the desktop app's own process (or an explicit
+            # one-session user confirmation).
+            if window_belongs_to(hwnd, "chatgpt.exe") or is_window_identity_confirmed(
+                hwnd
+            ):
+                return window
+        except Exception:
+            continue
+    return None
 
 
 def has_tree(window: auto.Control) -> bool:
@@ -247,6 +272,7 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
     text_nodes: list[TextNode] = []
     button_rects: dict[str, tuple[int, int, int, int]] = {}
     composer_present = False
+    composer_text = ""
     doc_seen = False
     processing = False
 
@@ -260,6 +286,8 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
                 cls = (control.ClassName or "").lower()
                 if name in COMPOSER_NAMES or "prosemirror" in cls:
                     composer_present = True
+                    if not composer_text:
+                        composer_text = _composer_text(control)[:4000]
             if control_type in (
                 auto.ControlType.ButtonControl,
                 auto.ControlType.HyperlinkControl,
@@ -291,7 +319,38 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
     chat_title = _toolbar_title(window)
     modal_open = _modal_open_from_buttons(button_rects)
     limit_text = _choose_limit_text(text_nodes, rect, button_rects, modal_open)
-    info = limit_info(limit_text, now) if limit_text else None
+    assessment = None
+    possible = None
+    if limit_text:
+        source = "modal" if modal_open else "banner"
+        if any(
+            node.name and (node.name in limit_text or limit_text in node.name)
+            for node in text_nodes
+        ):
+            # ChatGPT's pause banner sits in the conversation area; only the
+            # bottom-anchored banner or modal text is accepted above.
+            source = "banner"
+        assessment = assess_limit(limit_text, now=now, source=source)
+    if not limit_text:
+        possible = _recent_possible_limit(text_nodes, now)
+    if assessment is not None and assessment.info is None and assessment.possible:
+        possible = assessment
+    info = assessment.info if assessment else None
+    fingerprint = hashlib.sha256(
+        "\x1f".join(node.name for node in text_nodes[-30:] if node.name).encode(
+            "utf-8", errors="replace"
+        )
+    ).hexdigest()[:16]
+    try:
+        hwnd = int(window.NativeWindowHandle or 0)
+    except Exception:
+        hwnd = 0
+    identity = identity_for_window(hwnd, "chatgpt.exe")
+    minimized = False
+    try:
+        minimized = bool(hwnd and _is_window_minimized(hwnd))
+    except Exception:
+        minimized = False
 
     return UiSnapshot(
         tree_ready=doc_seen or composer_present,
@@ -304,6 +363,15 @@ def scan_window(window: auto.Control, now: datetime | None = None) -> UiSnapshot
         text_nodes=text_nodes,
         button_rects=button_rects,
         processing=processing,
+        limit_assessment=assessment,
+        possible_limit=possible,
+        limit_source=assessment.source if assessment else "",
+        composer_text=composer_text,
+        conversation_fingerprint=fingerprint,
+        identity_verified=identity.allowed,
+        identity_reason=identity.reason,
+        identity_checked=True,
+        minimized=minimized,
     )
 
 

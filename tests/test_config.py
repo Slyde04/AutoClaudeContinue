@@ -135,6 +135,56 @@ class ConfigStoreTests(unittest.TestCase):
         store.update(message="please continue with the UI work and test it")
         self.assertEqual(store.get().saved_messages, ("continue",))
 
+    def test_schema_version_and_attachment_limits_are_persisted(self):
+        store = ConfigStore(self.path)
+        self.assertEqual(store.get().schema_version, 2)
+        store.update(
+            attachments_max_files=999,
+            attachments_max_file_mb=-5,
+        )
+        config = store.get()
+        self.assertEqual(config.attachments_max_files, 8)
+        self.assertEqual(config.attachments_max_file_mb, 1)
+        store.update(attachments_max_files=4, attachments_max_file_mb=12)
+        again = ConfigStore(self.path).get()
+        self.assertEqual(again.attachments_max_files, 4)
+        self.assertEqual(again.attachments_max_file_mb, 12)
+
+    def test_malformed_types_and_extreme_attachment_paths_are_rejected(self):
+        self.write(
+            {
+                "poll_seconds": "abc",
+                "detection_enabled": "yes",
+                "automation_paused": "no",
+                "ui_scale": True,
+                "attachments": [
+                    "C:/ok.png",
+                    "C:/ok.png",
+                    "C:/" + "x" * 5000 + ".png",
+                    "C:/bad\u0000.png",
+                    42,
+                    "",
+                    "C:/second.txt",
+                ],
+            }
+        )
+        config = ConfigStore(self.path).get()
+        self.assertEqual(config.poll_seconds, 900)
+        self.assertTrue(config.detection_enabled)
+        self.assertFalse(config.automation_paused)
+        self.assertEqual(config.ui_scale, 100)
+        self.assertEqual(
+            config.attachments, ("C:/ok.png", "C:/second.txt")
+        )
+        self.assertIsInstance(config.saved_messages, tuple)
+
+    def test_normal_attachment_paths_are_kept(self):
+        paths = [f"C:/tmp/{index}.png" for index in range(12)]
+        self.write({"attachments": paths})
+        config = ConfigStore(self.path).get()
+        self.assertEqual(len(config.attachments), 8)
+        self.assertEqual(config.attachments[0], "C:/tmp/0.png")
+
     def test_autosaved_prefix_chain_is_pruned_on_load(self):
         full = "continue also please remember to make use of the new UI and revamp it."
         self.write(

@@ -76,11 +76,11 @@ class ChatGPTWindowDiscoveryTests(unittest.TestCase):
 
 
 class ProcessIdentityTests(unittest.TestCase):
-    def test_unknown_process_is_allowed(self):
+    def test_unknown_process_is_rejected_fail_closed(self):
         from autoclaude_continue import process_info
 
         with mock.patch.object(process_info, "window_process_name", return_value=""):
-            self.assertTrue(process_info.window_belongs_to(123, "claude.exe"))
+            self.assertFalse(process_info.window_belongs_to(123, "claude.exe"))
 
     def test_other_process_is_rejected(self):
         from autoclaude_continue import process_info
@@ -89,6 +89,59 @@ class ProcessIdentityTests(unittest.TestCase):
             process_info, "window_process_name", return_value="opera.exe"
         ):
             self.assertFalse(process_info.window_belongs_to(123, "claude.exe"))
+
+    def test_verified_identity_labels_unreadable_identity_unverified(self):
+        from autoclaude_continue import process_info
+
+        with mock.patch.object(process_info, "_window_pid", return_value=42), mock.patch.object(
+            process_info, "window_process_name", return_value=""
+        ):
+            identity = process_info.window_identity(123, "claude.exe")
+        self.assertFalse(identity.verified)
+        self.assertTrue(identity.unverified)
+        self.assertEqual(identity.pid, 42)
+        self.assertIn("unverified", identity.reason)
+
+    def test_identity_cache_invalidates_when_pid_changes(self):
+        from autoclaude_continue import process_info
+
+        process_info.invalidate_window_identity()
+        with mock.patch.object(
+            process_info, "_user32"
+        ) as user32, mock.patch.object(
+            process_info, "_window_pid", side_effect=[10, 10, 11, 11]
+        ), mock.patch.object(
+            process_info, "_query_process_name", side_effect=["claude.exe", "opera.exe"]
+        ) as query, mock.patch.object(
+            process_info.time, "monotonic", return_value=1000.0
+        ):
+            user32.IsWindow.return_value = True
+            self.assertEqual(process_info.window_process_name(5), "claude.exe")
+            self.assertEqual(process_info.window_process_name(5), "claude.exe")
+            self.assertEqual(query.call_count, 1)
+            self.assertEqual(process_info.window_process_name(5), "opera.exe")
+            self.assertFalse(process_info.window_belongs_to(5, "claude.exe"))
+        process_info.invalidate_window_identity()
+
+    def test_invalidate_forces_fresh_lookup(self):
+        from autoclaude_continue import process_info
+
+        process_info.invalidate_window_identity()
+        with mock.patch.object(
+            process_info, "_user32"
+        ) as user32, mock.patch.object(
+            process_info, "_window_pid", return_value=10
+        ), mock.patch.object(
+            process_info, "_query_process_name", side_effect=["claude.exe", "claude.exe"]
+        ) as query, mock.patch.object(
+            process_info.time, "monotonic", return_value=1000.0
+        ):
+            user32.IsWindow.return_value = True
+            process_info.window_process_name(5)
+            process_info.invalidate_window_identity(5)
+            process_info.window_process_name(5)
+            self.assertEqual(query.call_count, 2)
+        process_info.invalidate_window_identity()
 
 
 if __name__ == "__main__":

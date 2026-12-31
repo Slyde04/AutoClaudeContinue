@@ -167,7 +167,9 @@ def set_clipboard_image(path: str) -> bool:
             creationflags=0x08000000,
         )
         if result.returncode != 0:
-            log.warning("PowerShell clipboard error: %s", result.stderr.strip())
+            # Never log the raw PowerShell error: it can contain the path of
+            # the image the user is attaching.
+            log.warning("PowerShell could not place the image on the clipboard")
             return False
         return True
     except Exception:

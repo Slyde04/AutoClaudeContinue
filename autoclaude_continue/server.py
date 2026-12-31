@@ -9,6 +9,7 @@ started explicitly with an empty token (useful for browser previews).
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
 import os
@@ -27,22 +28,117 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__
+from . import __version__, permission_uia
 from .attachments import (
-    IMAGE_EXTENSIONS,
-    MAX_ATTACHMENTS,
+    MAX_IMAGE_THUMB_BYTES,
+    attachment_metadata,
     is_image,
+    is_safe_attachment_file,
+    provider_capability,
     save_clipboard_images,
+    validate_attachment,
 )
 from .automator import Automator
 from .config import Config, ConfigStore, default_data_dir
 from .logging_setup import setup_logging
+from .permission_assistant import (
+    PermissionAssistant,
+    PermissionDialog,
+    PermissionStore,
+    empty_permission_snapshot,
+)
+from .queue import (
+    QueueError,
+    QueueStore,
+    build_dry_run_plan,
+    empty_queue_snapshot,
+)
 from .resources import license_path
+from .run_state import RunStateStore
+from .updater import (
+    UPDATE_INITIAL_DELAY_SECONDS,
+    UPDATE_INTERVAL_SECONDS,
+    UpdateChecker,
+    idle_update_state,
+)
 
 log = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
 ACTIVITY_LIMIT = 120
+MAX_SSE_CLIENTS = 8
+SSE_QUEUE_SIZE = 200
+REPLACEABLE_EVENTS = frozenset(
+    {
+        "state",
+        "config",
+        "chats",
+        "run_state",
+        "queue",
+        "permission_assistant",
+        "update",
+    }
+)
+TAURI_ORIGINS = frozenset(
+    {
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+    }
+)
+
+
+def _is_loopback_host(value: str) -> bool:
+    """Validate a Host header without trusting DNS (blocks DNS rebinding)."""
+
+    host = (value or "").strip().lower()
+    if not host or any(ch in host for ch in " /\\@\t\r\n"):
+        return False
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        address = host[1:end]
+        rest = host[end + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return False
+        return address == "::1"
+    if host.count(":") > 1:
+        return False
+    if ":" in host:
+        name, port = host.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+    else:
+        name = host
+    return name in ("127.0.0.1", "localhost")
+
+
+def _origin_allowed(origin: str) -> bool:
+    """Allow the packaged Tauri WebView origin and explicit loopback previews."""
+
+    value = (origin or "").strip()
+    if not value:
+        return False
+    if value in TAURI_ORIGINS:
+        return True
+    try:
+        parts = urlparse(value)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return False
+    if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    try:
+        parts.port
+    except ValueError:
+        return False
+    return True
 
 LICENSE_FALLBACK = (
     "AutoClaudeContinue — End User License Agreement\n\n"
@@ -74,10 +170,25 @@ def _config_dict(config: Config) -> dict[str, Any]:
 
 
 class EventHub:
-    """Keeps a snapshot for new windows and fans events out to SSE clients."""
+    """Keeps a snapshot for new windows and fans events out to SSE clients.
 
-    def __init__(self, store: ConfigStore) -> None:
+    Client queues are bounded.  When a slow client falls behind, replaceable
+    state events are coalesced (the newest state wins) before older log events
+    are dropped, so the queue never grows without limit.
+    """
+
+    def __init__(
+        self,
+        store: ConfigStore,
+        run_state: RunStateStore | None = None,
+        update_state: dict[str, Any] | None = None,
+        queue_store: QueueStore | None = None,
+        permission_assistant: PermissionAssistant | None = None,
+    ) -> None:
         self.store = store
+        self.run_state = run_state
+        self.queue_store = queue_store
+        self.permission_assistant = permission_assistant
         self._lock = threading.Lock()
         self._clients: set[queue.Queue] = set()
         self._state = dict(STATE_STARTING)
@@ -85,13 +196,19 @@ class EventHub:
         self._chats: list[str] = []
         self._chat_app = ""
         self._chat_app_label = ""
+        self._update = dict(update_state) if update_state else idle_update_state()
         self._sequence = 0
+        self._closed = False
 
     # -- subscriptions -------------------------------------------------
 
     def subscribe(self) -> queue.Queue:
-        client: queue.Queue = queue.Queue(maxsize=1000)
+        client: queue.Queue = queue.Queue(maxsize=SSE_QUEUE_SIZE)
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Event hub is closed")
+            if len(self._clients) >= MAX_SSE_CLIENTS:
+                raise RuntimeError("Too many event-stream clients")
             self._clients.add(client)
             snapshot = self._snapshot_locked()
         client.put_nowait({"type": "hello", "snapshot": snapshot})
@@ -100,6 +217,53 @@ class EventHub:
     def unsubscribe(self, client: queue.Queue) -> None:
         with self._lock:
             self._clients.discard(client)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            clients = list(self._clients)
+            self._clients.clear()
+        for client in clients:
+            try:
+                client.put_nowait(None)
+            except queue.Full:
+                try:
+                    client.get_nowait()
+                    client.put_nowait(None)
+                except queue.Empty:
+                    pass
+
+    def _enqueue_locked(self, client: queue.Queue, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        # Coalesce replaceable state: drop any older queued event of the same
+        # type so the client always observes the latest snapshot.
+        if kind in REPLACEABLE_EVENTS:
+            kept: list[Any] = []
+            try:
+                while True:
+                    item = client.get_nowait()
+                    if item is None:
+                        kept.append(item)
+                        continue
+                    if isinstance(item, dict) and item.get("type") == kind:
+                        continue
+                    kept.append(item)
+            except queue.Empty:
+                pass
+            for item in kept:
+                try:
+                    client.put_nowait(item)
+                except queue.Full:
+                    break
+        for _attempt in range(2):
+            try:
+                client.put_nowait(event)
+                return
+            except queue.Full:
+                try:
+                    client.get_nowait()
+                except queue.Empty:
+                    return
 
     def publish(self, event: dict[str, Any]) -> None:
         if not event:
@@ -122,18 +286,23 @@ class EventHub:
                         "level": str(event.get("level") or "info"),
                     }
                 )
+            elif kind == "run_state":
+                # Snapshot reads the live RunStateStore; the event keeps the
+                # frontend's task card in sync immediately.
+                pass
+            elif kind == "queue":
+                # Snapshot reads the live QueueStore.  Never retain a queue
+                # event body here: jobs carry prompt text and local paths.
+                pass
+            elif kind == "permission_assistant":
+                # Snapshot reads the live runtime assistant; runtime on/off
+                # state is never persisted.
+                pass
+            elif kind == "update":
+                if isinstance(event.get("update"), dict):
+                    self._update = dict(event["update"])
             for client in list(self._clients):
-                try:
-                    client.put_nowait(event)
-                except queue.Full:
-                    try:
-                        client.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        client.put_nowait(event)
-                    except queue.Full:
-                        pass
+                self._enqueue_locked(client, event)
 
     def log(self, message: str, level: str = "info") -> None:
         if not message:
@@ -143,7 +312,22 @@ class EventHub:
 
     def config_changed(self, config: Config | None = None) -> None:
         current = config or self.store.get()
-        self.publish({"type": "config", "config": _config_dict(current)})
+        provider = (current.app_target or "claude").strip().lower()
+        if provider == "auto":
+            provider = "claude"
+        self.publish(
+            {
+                "type": "config",
+                "config": _config_dict(current),
+                "attachment_metadata": attachment_metadata(
+                    current.attachments, provider=provider
+                ),
+                "provider_capabilities": {
+                    key: provider_capability(key)
+                    for key in ("claude", "chatgpt", "terminal")
+                },
+            }
+        )
 
     # -- snapshot ------------------------------------------------------
 
@@ -152,25 +336,115 @@ class EventHub:
             return self._snapshot_locked()
 
     def _snapshot_locked(self) -> dict[str, Any]:
+        config = self.store.get()
+        provider = (config.app_target or "claude").strip().lower()
+        if provider == "auto":
+            provider = "claude"
+        run_state = (
+            self.run_state.summary()
+            if self.run_state is not None
+            else {"active_task_id": None, "tasks": []}
+        )
+        if self.queue_store is not None:
+            queue_snapshot = self.queue_store.snapshot()
+        else:
+            queue_snapshot = empty_queue_snapshot()
+        queue_snapshot["order_policy"] = getattr(
+            config, "queue_order", "sequential"
+        )
+        permission_snapshot = (
+            self.permission_assistant.snapshot()
+            if self.permission_assistant is not None
+            else empty_permission_snapshot()
+        )
+        data_dir = default_data_dir()
+        try:
+            store_path = getattr(self.store, "path", None)
+            if store_path is not None:
+                data_dir = Path(store_path).parent
+        except Exception:
+            pass
         return {
             "version": __version__,
-            "config": _config_dict(self.store.get()),
+            "config": _config_dict(config),
             "state": dict(self._state),
             "activity": list(self._activity),
             "chats": list(self._chats),
             "chat_app": self._chat_app,
             "chat_app_label": self._chat_app_label,
-            "data_dir": str(default_data_dir()),
+            "run_state": run_state,
+            "queue": queue_snapshot,
+            "permission": permission_snapshot,
+            "attachment_metadata": attachment_metadata(
+                config.attachments, provider=provider
+            ),
+            "provider_capabilities": {
+                key: provider_capability(key)
+                for key in ("claude", "chatgpt", "terminal")
+            },
+            "update": dict(self._update),
+            "data_dir": str(data_dir),
             "license_available": license_path() is not None,
         }
 
 
 class Backend:
-    def __init__(self, store: ConfigStore) -> None:
+    def __init__(
+        self,
+        store: ConfigStore,
+        run_state: RunStateStore | None = None,
+        *,
+        queue_store: QueueStore | None = None,
+        permission_store: PermissionStore | None = None,
+        updater: UpdateChecker | None = None,
+        auto_update_check: bool = False,
+        update_initial_delay: float = UPDATE_INITIAL_DELAY_SECONDS,
+        update_interval: float = UPDATE_INTERVAL_SECONDS,
+    ) -> None:
         self.store = store
+        store_path = getattr(store, "path", None)
+        data_dir = (
+            Path(store_path).parent if store_path is not None else default_data_dir()
+        )
+        if run_state is None:
+            run_state = RunStateStore(data_dir / "run_state.json")
+        self.run_state = run_state
+        if queue_store is None:
+            queue_store = QueueStore(data_dir / "queue.json")
+        self.queue_store = queue_store
+        if permission_store is None:
+            permission_store = PermissionStore(
+                data_dir / "permission_assistant.json"
+            )
+        self.permission_store = permission_store
+        if updater is None:
+            updater = UpdateChecker(data_dir=data_dir)
+        self.updater = updater
+        self._auto_update_check = auto_update_check
+        self._update_initial_delay = float(update_initial_delay)
+        self._update_interval = float(update_interval)
+        self._update_thread: threading.Thread | None = None
+        self._permission_thread: threading.Thread | None = None
+        self._permission_active: set[tuple[int, str]] = set()
         self.events: queue.Queue = queue.Queue()
-        self.automator = Automator(store, self.events)
-        self.hub = EventHub(store)
+        self.automator = Automator(
+            store,
+            self.events,
+            run_state=run_state,
+            queue_store=queue_store,
+        )
+        # Runtime permission state always starts OFF and is never persisted.
+        self.permission = PermissionAssistant(
+            permission_store, config_provider=store.get
+        )
+        self.hub = EventHub(
+            store,
+            run_state=run_state,
+            update_state=updater.snapshot(),
+            queue_store=queue_store,
+            permission_assistant=self.permission,
+        )
+        self.permission.set_on_change(self._publish_permission)
         self._stop = threading.Event()
         self._bridge: threading.Thread | None = None
         self._server: ThreadingHTTPServer | None = None
@@ -180,7 +454,78 @@ class Backend:
     def attach_server(self, server: ThreadingHTTPServer) -> None:
         self._server = server
 
+    def _publish_update(self, state: dict[str, Any]) -> None:
+        self.hub.publish({"type": "update", "update": dict(state)})
+
+    def _publish_permission(self, snapshot: dict[str, Any] | None = None) -> None:
+        payload = (
+            self.permission.snapshot() if snapshot is None else dict(snapshot)
+        )
+        self.hub.publish({"type": "permission_assistant", "permission": payload})
+
+    def _permission_loop(self) -> None:
+        while not self._stop.wait(0.8):
+            try:
+                self._permission_poll_once()
+            except Exception:
+                log.debug("Permission assistant poll failed", exc_info=True)
+
+    def _permission_poll_once(self) -> None:
+        """Observe dialogs only while enabled with a live verified target."""
+
+        if self.permission.state() != "watching":
+            self._permission_active.clear()
+            return
+        target = self.permission.current_target()
+        if not target:
+            self._permission_active.clear()
+            return
+        if not permission_uia.target_still_valid(target):
+            self._permission_active.clear()
+            self.permission.stop_for_target_loss()
+            return
+        dialogs = permission_uia.scan_dialogs(target)
+        current: list[tuple[PermissionDialog, tuple[int, str]]] = []
+        for dialog in dialogs[:3]:
+            try:
+                parsed = PermissionDialog.from_value(dialog)
+                current.append(
+                    (parsed, (parsed.window_handle, parsed.fingerprint))
+                )
+            except Exception:
+                continue
+        keys = {key for _, key in current}
+        # Forget dialogs that closed so a fresh dialog is evaluated again.
+        self._permission_active.intersection_update(keys)
+        for parsed, key in current:
+            if key in self._permission_active:
+                continue
+            self._permission_active.add(key)
+            hwnd = parsed.window_handle
+            try:
+                self.permission.handle_dialog(
+                    parsed,
+                    recheck=lambda t=target, h=hwnd: permission_uia.recheck_dialog(
+                        t, h
+                    ),
+                    click=permission_uia.click_dialog_button,
+                )
+            except Exception:
+                log.debug("Permission dialog handling failed", exc_info=True)
+
+    def _update_loop(self) -> None:
+        if self._stop.wait(max(0.0, self._update_initial_delay)):
+            return
+        while not self._stop.is_set():
+            try:
+                self.updater.check()
+            except Exception:
+                log.debug("Update check failed", exc_info=True)
+            if self._stop.wait(max(1.0, self._update_interval)):
+                return
+
     def start(self) -> None:
+        self.updater.set_listener(self._publish_update)
         self.hub.config_changed(self.store.get())
         self.automator.start()
         self._bridge = threading.Thread(
@@ -189,11 +534,28 @@ class Backend:
             daemon=True,
         )
         self._bridge.start()
+        self._permission_thread = threading.Thread(
+            target=self._permission_loop,
+            name="acc-permission-watch",
+            daemon=True,
+        )
+        self._permission_thread.start()
+        if self._auto_update_check:
+            self._update_thread = threading.Thread(
+                target=self._update_loop,
+                name="acc-update-check",
+                daemon=True,
+            )
+            self._update_thread.start()
 
     def stop(self) -> None:
         if self._stop.is_set():
             return
         self._stop.set()
+        try:
+            self.updater.set_listener(None)
+        except Exception:
+            log.debug("Could not detach the update listener", exc_info=True)
         try:
             self.automator.stop()
             self.automator.join(timeout=3.0)
@@ -201,6 +563,12 @@ class Backend:
             log.debug("Could not stop the automator cleanly", exc_info=True)
         if self._bridge is not None:
             self._bridge.join(timeout=1.0)
+        if self._permission_thread is not None:
+            self._permission_thread.join(timeout=1.0)
+        try:
+            self.hub.close()
+        except Exception:
+            log.debug("Could not close the event hub", exc_info=True)
         server = self._server
         if server is not None:
             threading.Thread(target=server.shutdown, daemon=True).start()
@@ -213,9 +581,9 @@ class Backend:
                 continue
             try:
                 kind = event.get("type")
-                if kind == "dev_mode":
-                    self.hub.config_changed(self.store.get())
-                elif kind == "draft_reset":
+                if kind == "draft_reset":
+                    # The automator updated the config store directly; emit a
+                    # fresh config snapshot before the draft event.
                     self.hub.config_changed(self.store.get())
                 self.hub.publish(event)
             except Exception:
@@ -228,46 +596,100 @@ class Backend:
         clean = {key: value for key, value in changes.items() if key in allowed}
         config = self.store.update(**clean)
         self.hub.config_changed(config)
+        if hasattr(self, "permission"):
+            if config.automation_paused:
+                # The global kill switch forces the permission assistant OFF
+                # so clearing the kill switch never silently resumes approvals.
+                moved = self.permission.global_kill_switch()
+                if moved:
+                    self._permission_active.clear()
+            self._publish_permission()
         self.automator.submit("config_changed")
         return config
 
     def add_attachments(self, paths: list[str]) -> dict[str, Any]:
-        current = list(self.store.get().attachments)
+        config = self.store.get()
+        provider = config.app_target
+        max_files = config.attachments_max_files
+        max_bytes = config.attachments_max_file_mb * 1024 * 1024
+        current = list(config.attachments)
+        seen = {str(Path(item)) for item in current}
         added = 0
         skipped = 0
+        errors: list[dict[str, str]] = []
         for raw in paths:
-            path = str(raw)
-            if not path or not is_image(path) or not Path(path).is_file():
+            candidate = str(raw).strip()
+            if not candidate:
                 skipped += 1
                 continue
-            if path in current:
+            info, reason = validate_attachment(
+                candidate,
+                provider=provider,
+                max_bytes=max_bytes,
+                require_provider_support=False,
+            )
+            if info is None:
+                skipped += 1
+                errors.append({"name": Path(candidate).name[:120], "reason": reason})
                 continue
-            if len(current) >= MAX_ATTACHMENTS:
+            if info.path in seen:
                 skipped += 1
                 continue
-            current.append(path)
+            if len(current) >= max_files:
+                skipped += 1
+                errors.append(
+                    {
+                        "name": info.name[:120],
+                        "reason": f"Attachment limit ({max_files}) reached.",
+                    }
+                )
+                continue
+            seen.add(info.path)
+            current.append(info.path)
             added += 1
-        self.update_config({"attachments": tuple(current)})
+        if added:
+            self.update_config({"attachments": tuple(current)})
+            self.hub.log(
+                f"{added} attachment{'s' if added != 1 else ''} added."
+                + (f" {skipped} skipped." if skipped else "")
+            )
         message = ""
         if added:
-            message = f"{added} image{'s' if added != 1 else ''} attached."
+            message = f"{added} attachment{'s' if added != 1 else ''} added."
             if skipped:
                 message += f" {skipped} skipped."
-            self.hub.log(message)
         elif skipped:
-            message = "No new images added."
+            message = "No new attachments added."
+        capability = provider_capability(provider)
         return {
             "added": added,
             "skipped": skipped,
             "message": message,
             "attachments": current,
+            "errors": errors,
+            "metadata": attachment_metadata(current, provider=provider),
+            "provider": capability,
         }
 
     def remove_attachment(self, path: str) -> dict[str, Any]:
-        current = [item for item in self.store.get().attachments if item != path]
+        raw = str(path)
+        resolved = ""
+        try:
+            resolved = str(Path(raw).resolve())
+        except (OSError, ValueError):
+            resolved = raw
+        current = [
+            item
+            for item in self.store.get().attachments
+            if item != raw and item != resolved
+        ]
         self.update_config({"attachments": tuple(current)})
-        self.hub.log("Image removed.")
-        return {"attachments": current}
+        self.hub.log("Attachment removed.")
+        config = self.store.get()
+        return {
+            "attachments": current,
+            "metadata": attachment_metadata(current, provider=config.app_target),
+        }
 
     def paste_attachments(self) -> dict[str, Any]:
         paths = save_clipboard_images()
@@ -280,7 +702,247 @@ class Backend:
             }
         return self.add_attachments(paths)
 
+    def set_automation_paused(self, paused: bool) -> Config:
+        config = self.update_config({"automation_paused": bool(paused)})
+        self.hub.log(
+            "Automation paused (kill switch)."
+            if config.automation_paused
+            else "Automation resumed."
+        )
+        return config
+
+    def check_status(self) -> None:
+        """Ask the worker for a read-only scan; never submits a message."""
+
+        self.automator.submit("check_status")
+        self.hub.log("Status check requested (read-only).")
+
+    def task_action(self, action: str, task_id: str | None = None) -> str:
+        mapping = {
+            "pause": "pause_task",
+            "takeover": "takeover",
+            "cancel": "cancel_task",
+            "mark_complete": "mark_complete",
+            "resume_reviewed": "resume_reviewed",
+        }
+        command = mapping.get(str(action or "").strip().lower())
+        if command is None:
+            raise ValueError("Unknown task action")
+        clean_id = str(task_id or "").strip() or None
+        self.automator.submit(command, **({"task_id": clean_id} if clean_id else {}))
+        return command
+
+    # -- Stage B queue -------------------------------------------------
+
+    def queue_snapshot(self) -> dict[str, Any]:
+        snapshot = self.queue_store.snapshot()
+        snapshot["order_policy"] = self.store.get().queue_order
+        return snapshot
+
+    def _queue_after_change(self) -> None:
+        self.hub.publish({"type": "queue", "queue": self.queue_snapshot()})
+        self.automator.submit("queue_changed")
+
+    def queue_job_for_edit(self, job_id: str) -> dict[str, Any]:
+        clean_id = str(job_id or "").strip()
+        if not clean_id:
+            raise ValueError("job_id is required")
+        job = self.queue_store.job_for_edit(clean_id)
+        if job is None:
+            raise ValueError("Unknown job")
+        return job
+
+    @staticmethod
+    def _queue_job_fields(body: dict[str, Any]) -> dict[str, Any]:
+        allowed = (
+            "name",
+            "provider",
+            "chat_name",
+            "chat_id",
+            "prompt",
+            "attachments",
+            "scheduling_policy",
+            "auto_continuation",
+            "completion_policy",
+            "max_continuations",
+            "max_retries",
+            "continuation_prompt",
+        )
+        return {key: body[key] for key in allowed if key in body}
+
+    def queue_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Apply one explicit queue mutation over the local API."""
+
+        clean_action = str(action or "").strip().lower()
+        job_id = str(body.get("job_id") or "").strip()
+
+        def require_job() -> str:
+            if not job_id:
+                raise ValueError("job_id is required")
+            return job_id
+
+        try:
+            if clean_action == "add":
+                config = self.store.get()
+                fields = self._queue_job_fields(body)
+                fields.setdefault("max_retries", config.queue_max_retries)
+                fields.setdefault(
+                    "max_continuations", config.queue_max_continuations
+                )
+                job = self.queue_store.add_job(
+                    enabled=bool(body.get("enabled", False)), **fields
+                )
+                job_id = job.id
+            elif clean_action in ("update", "edit"):
+                target = require_job()
+                fields = self._queue_job_fields(body)
+                self.queue_store.update_job(target, **fields)
+            elif clean_action == "duplicate":
+                job = self.queue_store.duplicate_job(require_job())
+                job_id = job.id
+            elif clean_action == "pause":
+                self.queue_store.pause_job(require_job())
+            elif clean_action == "resume":
+                self.queue_store.resume_job(require_job())
+            elif clean_action == "cancel":
+                self.queue_store.cancel_job(require_job())
+            elif clean_action == "complete":
+                self.queue_store.complete_job(require_job())
+            elif clean_action == "delete":
+                self.queue_store.delete_job(require_job())
+            elif clean_action == "reorder":
+                target = require_job()
+                index = body.get("index")
+                if index is not None:
+                    try:
+                        index = int(index)
+                    except (TypeError, ValueError):
+                        raise ValueError("index must be an integer") from None
+                direction = str(body.get("direction") or "").strip().lower()
+                self.queue_store.reorder_job(
+                    target, direction=direction, index=index
+                )
+            elif clean_action == "send_now":
+                if self.store.get().automation_paused:
+                    raise ValueError(
+                        "Automation is paused. Resume automation before sending."
+                    )
+                self.queue_store.request_send(require_job())
+            else:
+                raise ValueError("Unknown queue action")
+        except QueueError as exc:
+            raise ValueError(str(exc)) from None
+        except KeyError:
+            raise ValueError("Unknown job") from None
+        self._queue_after_change()
+        return {
+            "ok": True,
+            "action": clean_action,
+            "job_id": job_id or None,
+            "queue": self.queue_snapshot(),
+        }
+
+    def queue_dry_run(self) -> dict[str, Any]:
+        """Preview the next planned queue operation without focusing anything."""
+
+        config = self.store.get()
+        plan = build_dry_run_plan(
+            self.queue_store.jobs(),
+            order_policy=config.queue_order,
+            auto_advance=config.queue_auto_advance,
+            awaiting_advance=self.queue_store.awaiting_advance(),
+            advance_gate_job_id=self.queue_store.advance_gate_job_id(),
+            provider_status={},
+        )
+        self.hub.publish({"type": "queue_plan", "plan": plan})
+        return plan
+
+    # -- Stage C permission assistant ---------------------------------
+
+    def permission_snapshot(self) -> dict[str, Any]:
+        return self.permission.snapshot()
+
+    def permission_action(
+        self, action: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        clean = str(action or "").strip().lower()
+        if clean == "targets":
+            return {"ok": True, "targets": permission_uia.list_target_windows()}
+        if clean == "confirm_target":
+            window = permission_uia.verify_target_window(
+                body.get("app"), body.get("window_handle")
+            )
+            window["project"] = body.get("project")
+            snapshot = self.permission.confirm_target(window)
+            self.hub.log("Permission assistant target window confirmed.")
+            return {"ok": True, "permission": snapshot}
+        if clean == "clear_target":
+            snapshot = self.permission.clear_target()
+            return {"ok": True, "permission": snapshot}
+        if clean == "enable":
+            enabled = body.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a boolean")
+            if enabled:
+                target = self.permission.current_target()
+                if not target or not permission_uia.target_still_valid(target):
+                    if target is not None:
+                        self.permission.stop_for_target_loss()
+                    raise ValueError(
+                        "Confirm the verified target window before enabling."
+                    )
+            snapshot = self.permission.set_enabled(enabled)
+            self.hub.log(
+                "Permission assistant turned on."
+                if enabled
+                else "Permission assistant turned off."
+            )
+            return {"ok": True, "permission": snapshot}
+        if clean == "emergency_pause":
+            snapshot = self.permission.emergency_pause()
+            self.hub.log("Permission assistant emergency pause activated.")
+            return {"ok": True, "permission": snapshot}
+        if clean == "add_rule":
+            rule = self.permission.add_rule(
+                app=body.get("app"),
+                project=body.get("project"),
+                operation_label=body.get("operation_label"),
+                button_label=body.get("button_label"),
+                dialog_fingerprint=body.get("dialog_fingerprint"),
+            )
+            self.hub.log("Permission allowlist rule added.")
+            return {
+                "ok": True,
+                "rule": rule,
+                "permission": self.permission.snapshot(),
+            }
+        if clean == "revoke_rule":
+            removed = self.permission.revoke_rule(str(body.get("rule_id") or ""))
+            if not removed:
+                raise ValueError("Unknown allowlist rule.")
+            self.hub.log("Permission allowlist rule revoked.")
+            return {"ok": True, "permission": self.permission.snapshot()}
+        if clean == "clear_history":
+            self.permission.clear_history()
+            self.hub.log("Permission approval history cleared.")
+            return {"ok": True, "permission": self.permission.snapshot()}
+        raise ValueError("Unknown permission action")
+
+    def verify_chat(self) -> None:
+        self.automator.submit("verify_chat")
+
+    def confirm_identity(self) -> None:
+        self.automator.submit("confirm_identity")
+
+    def check_for_update(self) -> dict[str, Any]:
+        return self.updater.check()
+
+    def download_update(self) -> dict[str, Any]:
+        return self.updater.download()
+
     def send_now(self, message: str | None = None) -> Config:
+        if self.store.get().automation_paused:
+            raise ValueError("Automation is paused. Resume automation before sending.")
         if isinstance(message, str) and message.strip():
             self.update_config({"message": message.strip()})
         self.automator.submit("check_now")
@@ -302,6 +964,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         log.debug("HTTP %s - %s", self.address_string(), fmt % args)
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._request_origin_allowed():
+            self._json({"error": "forbidden origin"}, HTTPStatus.FORBIDDEN)
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self._cors()
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -311,8 +976,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if not self._request_origin_allowed():
+            self._json({"error": "forbidden origin"}, HTTPStatus.FORBIDDEN)
+            return
         if parsed.path.startswith("/api/"):
-            if not self._authorized(parsed):
+            if not self._authorized():
                 self._json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
                 return
         try:
@@ -326,6 +994,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                 )
             elif parsed.path == "/api/bootstrap":
                 self._json(self.backend.hub.snapshot())
+            elif parsed.path == "/api/queue":
+                self._json({"ok": True, "queue": self.backend.queue_snapshot()})
+            elif parsed.path == "/api/queue/job":
+                query = parse_qs(parsed.query)
+                job_id = (query.get("job_id") or [""])[0]
+                self._json(
+                    {"ok": True, "job": self.backend.queue_job_for_edit(job_id)}
+                )
+            elif parsed.path == "/api/permission":
+                self._json(
+                    {
+                        "ok": True,
+                        "permission": self.backend.permission_snapshot(),
+                    }
+                )
             elif parsed.path == "/api/events":
                 self._events()
             elif parsed.path == "/api/license":
@@ -336,8 +1019,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._serve_ui(parsed.path)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except ValueError as exc:
+            self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception:
-            log.exception("GET %s failed", self.path)
+            log.exception("GET request failed")
             try:
                 self._json({"error": "internal error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
             except Exception:
@@ -345,7 +1030,14 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
-        if not self._authorized(parsed):
+        if not self._request_origin_allowed():
+            # The request body has not been read; close instead of letting
+            # keep-alive parse leftover JSON as the next request line.
+            self.close_connection = True
+            self._json({"error": "forbidden origin"}, HTTPStatus.FORBIDDEN)
+            return
+        if not self._authorized():
+            self.close_connection = True
             self._json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
             return
         try:
@@ -362,12 +1054,55 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "Detection resumed." if config.detection_enabled else "Detection paused."
                 )
                 self._json({"ok": True, "config": _config_dict(config)})
+            elif path == "/api/automation":
+                paused = body.get("paused")
+                if not isinstance(paused, bool):
+                    raise ValueError("paused must be a boolean")
+                config = self.backend.set_automation_paused(paused)
+                self._json({"ok": True, "config": _config_dict(config)})
+            elif path == "/api/check-status":
+                self.backend.check_status()
+                self._json({"ok": True})
             elif path == "/api/send":
                 config = self.backend.send_now(body.get("message"))
                 self._json({"ok": True, "config": _config_dict(config)})
             elif path == "/api/chats/refresh":
                 self.backend.automator.submit("refresh_chats")
                 self._json({"ok": True})
+            elif path == "/api/chats/verify":
+                self.backend.verify_chat()
+                self._json({"ok": True})
+            elif path == "/api/identity/confirm":
+                self.backend.confirm_identity()
+                self._json({"ok": True})
+            elif path == "/api/update/check":
+                state = self.backend.check_for_update()
+                self._json({"ok": True, "update": state})
+            elif path == "/api/update/download":
+                state = self.backend.download_update()
+                ok = bool(state.get("downloaded")) and not state.get("error")
+                self._json({"ok": ok, "update": state})
+            elif path == "/api/tasks/action":
+                action = str(body.get("action") or "").strip().lower()
+                command = self.backend.task_action(action, body.get("task_id"))
+                self._json({"ok": True, "action": action, "command": command})
+            elif path == "/api/queue/action":
+                action = str(body.get("action") or "").strip().lower()
+                result = self.backend.queue_action(action, body)
+                self._json(result)
+            elif path == "/api/queue/dry-run":
+                plan = self.backend.queue_dry_run()
+                self._json(
+                    {
+                        "ok": True,
+                        "plan": plan,
+                        "queue": self.backend.queue_snapshot(),
+                    }
+                )
+            elif path == "/api/permission/action":
+                action = str(body.get("action") or "").strip().lower()
+                result = self.backend.permission_action(action, body)
+                self._json(result)
             elif path == "/api/attachments":
                 action = str(body.get("action") or "add")
                 if action == "paste":
@@ -376,6 +1111,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     result = self.backend.remove_attachment(str(body.get("path") or ""))
                 else:
                     paths = body.get("paths") or []
+                    if not isinstance(paths, list):
+                        raise ValueError("paths must be a list")
                     result = self.backend.add_attachments(
                         [str(item) for item in paths if str(item).strip()]
                     )
@@ -399,7 +1136,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:
-            log.exception("POST %s failed", self.path)
+            log.exception("POST request failed")
             try:
                 self._json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             except Exception:
@@ -407,18 +1144,28 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     # -- auth / responses ---------------------------------------------
 
-    def _authorized(self, parsed) -> bool:
+    def _request_origin_allowed(self) -> bool:
+        host = self.headers.get("Host", "")
+        if host and not _is_loopback_host(host):
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != "" and not _origin_allowed(origin):
+            return False
+        return True
+
+    def _authorized(self) -> bool:
         if not self.token:
             return True
         supplied = self.headers.get("X-ACC-Token", "")
         if not supplied:
-            supplied = parse_qs(parsed.query).get("token", [""])[0]
-        return supplied == self.token
+            return False
+        return hmac.compare_digest(supplied, self.token)
 
     def _cors(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Vary", "Origin")
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and _origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
 
     def _json(self, payload: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -456,6 +1203,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if length <= 0:
             return {}
         if length > MAX_BODY_BYTES:
+            self.close_connection = True
             raise ValueError("Request body is too large")
         raw = self.rfile.read(length)
         if not raw:
@@ -471,17 +1219,24 @@ class ApiHandler(BaseHTTPRequestHandler):
     # -- SSE -----------------------------------------------------------
 
     def _events(self) -> None:
-        client = self.backend.hub.subscribe()
-        self.send_response(HTTPStatus.OK)
-        self._cors()
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache, no-transform")
-        self.send_header("Connection", "keep-alive")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        self.close_connection = True
-        last_ping = time.monotonic()
         try:
+            client = self.backend.hub.subscribe()
+        except RuntimeError:
+            self._json(
+                {"error": "event stream unavailable"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        try:
+            self.send_response(HTTPStatus.OK)
+            self._cors()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.close_connection = True
+            last_ping = time.monotonic()
             while True:
                 try:
                     event = client.get(timeout=5.0)
@@ -491,6 +1246,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                         last_ping = time.monotonic()
                     continue
+                if event is None:
+                    # EventHub.close() uses None as the shutdown sentinel.
+                    break
                 payload = json.dumps(event, ensure_ascii=False)
                 kind = str(event.get("type") or "message")
                 self.wfile.write(
@@ -501,7 +1259,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            self.backend.hub.unsubscribe(client)
+            try:
+                self.backend.hub.unsubscribe(client)
+            except Exception:
+                pass
 
     # -- static preview ------------------------------------------------
 
@@ -550,52 +1311,84 @@ class ApiHandler(BaseHTTPRequestHandler):
     # -- misc ----------------------------------------------------------
 
     def _thumbnail(self, parsed) -> None:
-        raw = parse_qs(parsed.query).get("path", [""])[0]
-        path = Path(unquote(raw)).resolve()
-        allowed = {
-            str(Path(item).resolve()).lower()
-            for item in self.backend.store.get().attachments
-        }
-        if str(path).lower() not in allowed:
+        values = parse_qs(parsed.query).get("path") or []
+        raw = values[0] if len(values) == 1 else ""
+
+        def reject() -> None:
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+
+        if not raw:
+            reject()
+            return
+        safe = is_safe_attachment_file(raw)
+        if safe is None or not is_image(safe):
+            reject()
+            return
+        allowed: set[str] = set()
+        for item in self.backend.store.get().attachments:
+            canonical = is_safe_attachment_file(item)
+            if canonical is not None:
+                allowed.add(os.path.normcase(str(canonical)).lower())
+        if os.path.normcase(str(safe)).lower() not in allowed:
+            reject()
+            return
+        try:
+            if safe.stat().st_size > MAX_IMAGE_THUMB_BYTES:
+                reject()
+                return
+        except OSError:
+            reject()
             return
         try:
             from PIL import Image
 
-            with Image.open(path) as image:
+            with Image.open(safe) as image:
                 image = image.convert("RGBA")
                 image.thumbnail((72, 72), Image.Resampling.LANCZOS)
                 buffer = BytesIO()
                 image.save(buffer, format="PNG")
             data = buffer.getvalue()
         except Exception:
-            log.debug("Could not render thumbnail for %s", path, exc_info=True)
-            self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+            # Never log the attachment path or exception text (which can
+            # include the path); all failures look identical to the client.
+            log.debug("Rejected thumbnail request")
+            reject()
+            return
+        if len(data) > MAX_IMAGE_THUMB_BYTES:
+            reject()
             return
         try:
             self.send_response(HTTPStatus.OK)
             self._cors()
             self.send_header("Content-Type", "image/png")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "private, max-age=300")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _data_dir(self) -> Path:
+        store = getattr(self.backend, "store", None)
+        store_path = getattr(store, "path", None)
+        if store_path is not None:
+            return Path(store_path).parent
+        return default_data_dir()
+
     def _open_target(self, target: str) -> None:
+        data_dir = self._data_dir()
         if target == "log":
-            path = default_data_dir() / "app.log"
+            path = data_dir / "app.log"
         elif target == "license":
             path = license_path()
         else:
-            path = default_data_dir()
+            path = data_dir
         if path is None:
             raise ValueError("That file is not available")
         if path.exists() or path.suffix == "":
             os.startfile(str(path))  # type: ignore[attr-defined]
         else:
-            raise ValueError(f"Not found: {path}")
+            raise ValueError("That file is not available")
 
     @staticmethod
     def _license_text() -> str:
@@ -668,7 +1461,12 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging()
     log.info("Starting AutoClaudeContinue backend %s", __version__)
     store = ConfigStore()
-    backend = Backend(store)
+    auto_update = os.environ.get("ACC_DISABLE_UPDATE_CHECK", "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+    )
+    backend = Backend(store, auto_update_check=auto_update)
     handler = type(
         "BoundApiHandler",
         (ApiHandler,),

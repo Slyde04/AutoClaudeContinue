@@ -26,10 +26,77 @@ class LimitInfo:
     raw: str
     reset_at: datetime | None
     estimated: bool = False
+    source: str = "banner"
+    confidence: float = 1.0
+    matched_rule: str = "legacy"
 
     @property
     def has_reset_time(self) -> bool:
         return self.reset_at is not None
+
+    @property
+    def reset_is_explicit(self) -> bool:
+        return self.reset_at is not None and not self.estimated
+
+    @property
+    def actionable(self) -> bool:
+        return self.confidence >= AUTO_CONFIDENCE_THRESHOLD
+
+
+@dataclass(frozen=True)
+class LimitAssessment:
+    """Confidence-scored rate-limit evidence.
+
+    ``info`` is only populated for high-confidence UI sources that may drive
+    automatic scheduling.  ``possible`` marks ambiguous or untrusted evidence
+    ("Possible limit — verify manually") which must never schedule or send.
+    """
+
+    info: LimitInfo | None
+    possible: bool
+    confidence: float
+    source: str
+    matched_rule: str = ""
+    rejected_reason: str = ""
+
+
+# Sources that UI adapters may attach to limit evidence.  Only the first group
+# can independently trigger scheduling; transcript/sidebar/documentation text
+# is never trusted even when it happens to match a banner regex.
+SOURCE_CONFIDENCE = {
+    "banner": 0.97,
+    "status_region": 0.95,
+    "modal": 0.95,
+    "dialog": 0.93,
+    "overlay": 0.9,
+    "toast": 0.88,
+    "alert": 0.88,
+    "provider_status": 0.9,
+    "terminal_error": 0.85,
+    "transcript": 0.15,
+    "conversation": 0.15,
+    "sidebar": 0.1,
+    "settings": 0.1,
+    "documentation": 0.1,
+    "generic": 0.25,
+}
+TRUSTED_SOURCES = frozenset(
+    {
+        "banner",
+        "status_region",
+        "modal",
+        "dialog",
+        "overlay",
+        "toast",
+        "alert",
+        "provider_status",
+        "terminal_error",
+    }
+)
+UNTRUSTED_SOURCES = frozenset(
+    {"transcript", "conversation", "sidebar", "settings", "documentation", "generic"}
+)
+AUTO_CONFIDENCE_THRESHOLD = 0.75
 
 
 def limit_is_active(info: LimitInfo, now: datetime | None = None) -> bool:
@@ -185,11 +252,60 @@ _DURATION_UNITS = {
 _RECENT_RESET_GRACE = timedelta(hours=2)
 
 
+_RULE_NAMES = (
+    "out-of-free-messages",
+    "out-of-messages",
+    "free-messages-return",
+    "message-limit",
+    "usage-limit",
+    "reached-limit",
+    "reached-the-limit",
+    "limit-reached",
+    "you-hit-limit",
+    "you-have-hit-limit",
+    "claude-message-limit",
+    "rate-limit-exceeded",
+    "rate-limited",
+    "wait-before-retry",
+    "wait-before-retry-short",
+    "keep-chatting-pro",
+    "upgrade-to-pro",
+    "free-plan-limit",
+    "plus-plan-limit",
+    "message-cap",
+    "usage-cap",
+    "message-quota",
+    "daily-limit",
+    "chat-paused",
+    "your-limit-resets",
+    "limits-will-reset",
+    "limit-resets-in",
+    "send-messages-again",
+    "available-again",
+    "come-back",
+    "upgrade-to-plus",
+)
+
+
+def _matched_rule(text: str) -> str:
+    low = _normalize(text)
+    for name, pattern in zip(_RULE_NAMES, _LIMIT_PATTERNS):
+        if pattern.search(low):
+            return name
+    return ""
+
+
+_ANY_LIMIT_RE = re.compile(
+    "|".join(f"(?:{pattern.pattern})" for pattern in _LIMIT_PATTERNS)
+)
+
+
 def looks_like_limit(text: str) -> bool:
     """Return True when *text* looks like one of Claude's limit messages."""
 
-    low = _normalize(text)
-    return any(pattern.search(low) for pattern in _LIMIT_PATTERNS)
+    if not text:
+        return False
+    return _ANY_LIMIT_RE.search(_normalize(text)) is not None
 
 
 def parse_reset_time(text: str, now: datetime | None = None) -> datetime | None:
@@ -227,13 +343,124 @@ def parse_reset_time(text: str, now: datetime | None = None) -> datetime | None:
     return None
 
 
-def limit_info(text: str, now: datetime | None = None) -> LimitInfo | None:
-    """Return a :class:`LimitInfo` when *text* is a limit message."""
+def _clock_is_ambiguous(text: str, now: datetime | None = None) -> bool:
+    """True for a bare 12-hour clock time without an AM/PM marker."""
 
-    if not looks_like_limit(text):
-        return None
+    low = _normalize(text)
+    if _parse_relative(low, now or datetime.now()) is not None:
+        return False
+    clock = _find_clock(low)
+    if clock is None:
+        return False
+    hour, _minute, ampm, _pos = clock
+    return ampm is None and 1 <= hour <= 12
+
+
+def assess_limit(
+    text: str,
+    *,
+    now: datetime | None = None,
+    source: str = "banner",
+) -> LimitAssessment:
+    """Classify rate-limit *text* by evidence source and confidence.
+
+    Only trusted UI regions (banner/status/modal/toast/terminal error) can
+    produce an actionable :class:`LimitInfo`.  Transcript, sidebar, settings,
+    documentation, and generic text yield a non-actionable "possible" result
+    that must never schedule a send.
+    """
+
+    source = (source or "banner").strip().lower()
+    confidence = float(SOURCE_CONFIDENCE.get(source, 0.2))
+    if not text or not looks_like_limit(text):
+        return LimitAssessment(
+            info=None,
+            possible=False,
+            confidence=0.0,
+            source=source,
+            rejected_reason="no limit phrase",
+        )
+    rule = _matched_rule(text)
+    if source in UNTRUSTED_SOURCES or source not in TRUSTED_SOURCES:
+        return LimitAssessment(
+            info=None,
+            possible=True,
+            confidence=confidence,
+            source=source,
+            matched_rule=rule,
+            rejected_reason=f"untrusted source: {source}",
+        )
+    now = now or datetime.now()
     reset = parse_reset_time(text, now)
-    return LimitInfo(raw=text, reset_at=reset, estimated=reset is None)
+    ambiguous = reset is not None and _clock_is_ambiguous(text, now)
+    if reset is not None:
+        confidence = min(1.0, confidence + 0.02)
+    else:
+        confidence = max(0.0, confidence - 0.15)
+    info = LimitInfo(
+        raw=text,
+        reset_at=reset,
+        estimated=reset is None or ambiguous,
+        source=source,
+        confidence=round(confidence, 3),
+        matched_rule=rule,
+    )
+    if confidence < AUTO_CONFIDENCE_THRESHOLD:
+        return LimitAssessment(
+            info=None,
+            possible=True,
+            confidence=info.confidence,
+            source=source,
+            matched_rule=rule,
+            rejected_reason="below confidence threshold",
+        )
+    return LimitAssessment(
+        info=info,
+        possible=False,
+        confidence=info.confidence,
+        source=source,
+        matched_rule=rule,
+    )
+
+
+def limit_info(
+    text: str,
+    now: datetime | None = None,
+    *,
+    source: str = "banner",
+) -> LimitInfo | None:
+    """Return a :class:`LimitInfo` when *text* is a trusted limit message."""
+
+    assessment = assess_limit(text, now=now, source=source)
+    return assessment.info
+
+
+def describe_assessment(assessment: LimitAssessment) -> str:
+    """Short diagnostics line; never includes conversation/prompt text."""
+
+    info = assessment.info
+    parts = [
+        f"source={assessment.source}",
+        f"confidence={assessment.confidence:.2f}",
+        f"rule={assessment.matched_rule or 'none'}",
+    ]
+    if info is not None:
+        parts.append(
+            "reset="
+            + (
+                info.reset_at.isoformat(timespec="minutes")
+                if info.reset_at is not None
+                else "unknown"
+            )
+        )
+        parts.append("reset_kind=" + ("estimated" if info.estimated else "explicit"))
+        parts.append("action=schedule")
+    else:
+        parts.append("action=none")
+        parts.append(
+            "rejected=" + (assessment.rejected_reason or "not actionable")
+        )
+    return "; ".join(parts)
 
 
 def format_reset_time(dt: datetime, now: datetime | None = None) -> str:

@@ -35,6 +35,24 @@ class AppAdapter:
             return self.module.find_window(config)
         return self.module.find_window()
 
+    def find_candidate(self, config: Config | None = None) -> auto.Control | None:
+        """Best app-shaped window even when process identity is unverified.
+
+        Used only to report the unverified state without launching a duplicate
+        and to support explicit user confirmation; never for automation.
+        """
+
+        finder = getattr(self.module, "find_candidate_window", None)
+        if finder is None:
+            return None
+        try:
+            if self.accepts_config:
+                return finder(config)
+            return finder()
+        except Exception:
+            log.debug("Could not find a candidate %s window", self.display_name, exc_info=True)
+            return None
+
     def has_tree(self, window: auto.Control) -> bool:
         return self.module.has_tree(window)
 
