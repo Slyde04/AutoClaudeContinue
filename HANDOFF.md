@@ -4,7 +4,7 @@ Workspace: `D:\Development\WorkFlows\AutoClaudeContinue`
 
 ## 2026-12-31 Stage B queue, Stage C permission assistant, task-tray UI, and v1.6.0 release
 
-Status: implemented and verified locally; **version bumped to 1.6.0** for the release build. Release publication and live update verification are recorded below once the release is uploaded.
+Status: implemented, verified, and **released as v1.6.0** (commit `a83c3a7`, tag `v1.6.0`, GitHub release published 2026-12-31). Release and live update verification are recorded below; the running 1.5.0 portable instance was left untouched.
 
 ### Stage B — multi-task queue
 
@@ -80,7 +80,24 @@ Both portable exes report FileVersion 1.6.0 / ProductVersion 1.6.0.
 
 - `ready=true`; unauthenticated `/api/bootstrap` → 401; authenticated `/api/bootstrap` → 200 with `version="1.6.0"`, `automation_paused=true`, `detection_enabled=false`, `permission.state="paused"`, initial update state `idle`.
 - Created 3 queue jobs; reorder `index:0` moved the third to the top (`[Three, One, Two]`, priorities `[0,1,2]`); queue snapshot contained no prompt bodies.
-- Live `POST /api/update/check` before publishing v1.6.0 returned `status="up_to_date"`, current `1.6.0`, latest `1.5.0`; process tree exited and no test sidecars remain.
+- Live `POST /api/update/check` before publishing v1.6.0 returned `status="up_to_date"`, current `1.6.0`, latest `1.5.0`; after publishing, the same check returned `up_to_date`, current/latest `1.6.0`; process tree exited and no test sidecars remain.
+
+**Release v1.6.0 (published)**
+
+- Commit `a83c3a7` pushed to `main`; annotated tag `v1.6.0` pushed; GitHub release published 2026-12-31T15:19:39Z as **Latest** (non-draft, non-prerelease): https://github.com/Slyde04/AutoClaudeContinue/releases/tag/v1.6.0
+- `.github/workflows/release.yml` is manual `workflow_dispatch` for an existing tag (tests + `build.ps1` + package/publish); pushing the tag did not trigger the old legacy workflow.
+- Published assets (verified via `gh release view` and unauthenticated `/releases/latest`; GitHub `digest` values match the local build):
+
+| Asset | Bytes | GitHub SHA-256 digest |
+| --- | ---: | --- |
+| `AutoClaudeContinue_1.6.0_x64-setup.exe` | 34,009,842 | `sha256:3783baec053d20e82ce147bff9dd3dccbf94425a73b20ff23dc12d1277c9260b` |
+| `AutoClaudeContinue-1.6.0-windows-x64.zip` | 34,762,681 | `sha256:6deba09d501c45e29a53042da903db194b2025ab73cad54a6e2bf310b8049842` |
+| `AutoClaudeContinue-1.6.0-source.zip` | 7,885,475 | `sha256:4b9f9c6ed6b90450120f073c05ea6d7ed674f2ca8f46384a8fceb414998f2960` |
+
+- **Real autoupdate path** (`...\verify_real_update_160.py`, output `...\acc-real-update-verify-160.json`, temp data dir): `UpdateChecker(current_version="1.5.0")` checked the live GitHub API and returned `status="available"`, `latest_version="1.6.0"`, `asset_name="AutoClaudeContinue_1.6.0_x64-setup.exe"`, size 34,009,842, digest `sha256:3783…6b`. `download()` returned `status="ready"`, `downloaded=true` in 5.68 s; the downloaded installer is 34,009,842 bytes with SHA-256 `3783…6b` matching the release digest and local installer, and `verified_update.json` contains the matching version/name/size/digest/release URL. `UpdateChecker(current_version="1.6.0")` and the portable sidecar `/api/update/check` return `up_to_date` with latest `1.6.0`.
+- Note: the first unauthenticated `/releases/latest` request immediately after publishing briefly returned cached v1.5.0; a retry returned v1.6.0. The app's startup/6-hour check retries normally.
+- The user's running portable 1.5.0 instance was left untouched. Its shell/backend hashes (`4B11E468…BD99` / `3FB2293A…3004`) match the Stage A 1.5.0 build that includes the in-app updater, so it will show v1.6.0 on the next background check or when the user clicks **Check for updates** (portable 1.6.0 was built alongside it in a separate folder).
+- **Live install/relaunch was not executed** on the user's running app: Tauri `install_update` (`/S /R /UPDATE` spawn, quit, backend restart on failure) remains covered by Rust unit tests and code review only; the real release check, download, SHA-256 verification, and manifest path were executed against the published installer.
 
 **Not verified for this build (truthful)**
 
