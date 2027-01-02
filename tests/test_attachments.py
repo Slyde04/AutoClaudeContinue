@@ -18,9 +18,15 @@ from autoclaude_continue.attachments import (
 )
 
 
+def _attachment_tempdir():
+    # Attachment fixtures must live on a real path (no junctioned parent);
+    # some CI temp directories resolve through a junction and are rejected.
+    return tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent)
+
+
 class AttachmentValidationTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = _attachment_tempdir()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.image = self.root / "shot.png"

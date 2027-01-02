@@ -553,9 +553,15 @@ class EventHubTests(unittest.TestCase):
         backend.stop()
 
 
+def _attachment_tempdir():
+    # Attachment fixtures must live on a real path (no junctioned parent);
+    # some CI temp directories resolve through a junction and are rejected.
+    return tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent)
+
+
 class AttachmentTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = _attachment_tempdir()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.backend = server.Backend(ConfigStore(root / "config.json"))

@@ -176,9 +176,15 @@ class QueueHarness:
             self.automator._tick()
 
 
+def _attachment_tempdir():
+    # Attachment fixtures must live on a real path (no junctioned parent);
+    # some CI temp directories resolve through a junction and are rejected.
+    return tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent)
+
+
 class StageBQueueTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = _attachment_tempdir()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.image_a = self.root / "a.png"
