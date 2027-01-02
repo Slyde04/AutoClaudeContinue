@@ -1,6 +1,57 @@
-# Handoff — AutoClaudeContinue v1.6.0
+# Handoff — AutoClaudeContinue v1.7.0
 
 Workspace: `D:\Development\WorkFlows\AutoClaudeContinue`
+
+## 2027-01-02 UI/UX and reliability overhaul (fixes.md) — v1.7.0 release
+
+Status: implemented, verified, and **released as v1.7.0** (commit `5ffbcb2`, annotated tag `v1.7.0`, GitHub release published 2027-01-02 via workflow run `53280107474`). Source frontend + headless Python sidecar were smoke-tested on a disposable temp APPDATA (`C:\Users\maysa\AppData\Local\Temp\opencode\acc-ia-smoke-2`, port 8791, `dry_run=true`, permission preview-only); the live app on the host was not replaced. Untracked `Overhaul.md`, `fixes.md`, and `acc-*.png` screenshots were left untouched/out of the release commit.
+
+### What changed
+
+- **Desktop IA:** `desktop/index.html` now has compact Home (status, overview, task tray, attention, activity, compact permission card, collapsed quick send/setup/rules/history), Tasks as the main working area, Settings in grouped two-column cards, and practical-first About. Legacy contract IDs/tokens and existing APIs/routes are preserved.
+- **Shared pure UI logic:** new `desktop/ui-logic.js` (`globalThis.ACCLogic`) centralizes page metadata, per-status task actions, queue action plans/next-step text, queue form validation/dirty snapshots, attention guidance, and queue summary text; `tests/frontend_logic.test.js` + Python wrapper cover it.
+- **Task/quick-send defects:** no-task Current task card and action area are hidden; only valid per-status actions render. Quick Send `Send now` is disabled with truthful titles during dry-run/global pause, guards in the handler, confirms destination, disables while pending, reports only that a send was requested, and restores on failure. Queue actions have duplicate-click guards; backend `POST /api/send`, `queue_action("send_now")`, and `Automator._tick` manual requests now refuse/block dry-run sends; dry-run queue preview truthfully emits `dry_run`.
+- **Queue form/composer:** sections (Basics, Message, Attachments, collapsed Schedule & advanced), persistent labels, inline errors, dirty-cancel confirmation, internal form scroll with non-sticky footer, left-aligned text inputs; edit fetch includes attachment metadata (Missing/Unsupported/Image badges) without exposing queue prompt bodies or attachment paths in snapshots/events/logs; markdown toolbars/preview remain safe DOM-only.
+- **Permission assistant:** starts OFF after restart; meta strip visibility fixed; observed prompt button selection never preselects; emergency pause shown only while watching; explicit scan/select/scope/confirm/enable/disable/emergency-pause/clear-target flows; seeded allowlist rule list + revoke; history clear; global pause leaves it OFF after resume; async busy guard.
+- **Accessibility/visual:** system UI font default with opt-in OpenDyslexic persisted via backward-compatible `Config.font_family` (`system`/`opendyslexic`); switches expose `role="switch"`/`aria-checked` with Space/Enter; segmented controls expose `aria-pressed`; 36px+ hit targets (46×36 switch hit area); contained/non-distorted logo, no backdrop filters/infinite animations/will-change; Settings chat controls now wrap cleanly; text inputs left-aligned.
+
+### Verification (2027-01-02)
+
+| Check | Result |
+| --- | --- |
+| `python -m unittest discover -s tests` | **375 tests OK** (adds config/server/automator font+dry-run guards, desktop contracts, frontend logic wrapper) |
+| `cargo test --manifest-path src-tauri\Cargo.toml` | **5 passed, 0 failed** |
+| `node --test tests\frontend_logic.test.js` | **12 passed, 0 failed** |
+| `node --check desktop\app.js` | OK |
+| `python -m compileall -q autoclaude_continue tests` | OK |
+
+**Browser smoke** (source frontend + `python -m autoclaude_continue.server --no-token --ui-dir desktop --port 8791`, temp APPDATA; `ACC_DISABLE_UPDATE_CHECK=1`; no real sends; permission preview-only true):
+
+- Navigation/active state/page scrolling/focus, dialog Escape + backdrop + focus return, theme/font/scale persistence across reload/restart (font System ↔ OpenDyslexic, light/dark, scale 100).
+- Quick Send: dry-run and paused states disable `Send now` with truthful titles; backend `/api/send` returns 400 and does not change message; config dry-run never opens composer/send. Draft autosave, presets, markdown toolbar/preview/XSS safety, attachments metadata/remove/add, provider note verified.
+- Tasks: New task form opens reliably with healthy backend (original isolated-preview report was unavailable-backend state, not reproducible here); validation inline errors/focus, dirty-cancel confirm, API-failure preserves draft and restores submit; create/edit/duplicate/delete/complete/cancel/pause/resume/Up/Down/drag-drop reorder persisted after reload; order policy and auto-advance switches via Enter/Space update backend and persist; Send-now disabled in dry-run; history/details readable; duplicate-click guard and simulated network failure restore state without changing queue.
+- Permission assistant: Reload/restart OFF, target scan/select/scope/confirm, meta strip shown, Space/Enter toggle, preview-only watching summary/emergency pause, target clear (confirm cancel/accept), no-target toggle reset, global pause/resume leaves OFF, clear history, seeded rule listed and revoked/persisted; backend refusals verified when no target. Observed prompt → add-rule live flow and target-window-loss live watcher were not triggered (no real permission dialog or closing a user window); backend tests cover policy/target loss and UI contracts cover the explicit selection behavior.
+- About: update check duplicate clicks produce one request and restore on failure; current/latest version; data/log endpoint actions returned success on temp data (Explorer/editor may have opened on host temp files); link destinations YouTube/Discord verified; license dialog loads text, closes via button/Escape/backdrop, returns focus.
+- Error/console: simulated `/api/detection`, `/api/update/check`, `/api/queue/action` network failures show error toasts and restore controls; clean reload produced zero page errors and zero console output; backend log had no tracebacks/500s; scan found no prompt bodies or attachments paths in logs/queue snapshots/events (full edit fetch intentionally returns stored prompt/attachment list).
+- **Responsive/theme/font matrix:** all 16 combinations of 1200×900, 1000×700, 900×600, 760×600 × (dark/light) × (system/OpenDyslexic) audited with every page/disclosure + open queue form: zero document/body/page horizontal overflow, zero clipped controls, zero under-36px interactive controls, contained logo; sidebar rail switches at ≤860px. Screenshots saved as `acc-final-*.png` (Home/Tasks/new task/Settings/About; both themes/fonts; all sizes).
+- **Not live-verified (limitations):** packaged Tauri/WebView2-specific native file/image pickers and cancellation, tray events, native zoom (`130%`/125% scale), packaged installer/update download/verify/install/relaunch, and true end-to-end provider sends/true result or queue Send-now confirm path (audit forbids real sends; dry-run/paused blocking, fetch-confirm simulation, backend guards, and tests cover what is safe). Live rate-limit countdown and identity-confirmation appearance were not triggered (covered by automator/contract tests). No GPU/animation issues observed; reduced-motion CSS remains.
+
+### Release v1.7.0 (published 2027-01-02)
+
+- Version bumped consistently to **1.7.0** (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `autoclaude_continue/__init__.py`, `version_info.txt`, `desktop/app.js`, `desktop/index.html`); `RELEASE_NOTES.md` updated for 1.7.0.
+- Local pre-release build: `powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1` built `AutoClaudeContinue_1.7.0_x64-setup.exe` and `dist\AutoClaudeContinue-1.7.0-portable.zip`; portable exes report FileVersion/ProductVersion `1.7.0`; packaged portable sidecar smoke (`...\smoke_portable_sidecar_170.py`, output `...\acc-release-smoke-170.json`) returned `version="1.7.0"`, auth enforced (401 without token), queue reorder/privacy intact, and `update_check` showed `up_to_date` vs latest 1.6.0 before publishing.
+- First workflow run (`53279842978`) failed in `Run tests` on GitHub's Windows runner because its temp directory resolves through a junction, so attachment safety checks rejected test fixtures under `TemporaryDirectory()`. Fixed test-only (commit `5ffbcb2`) by placing attachment fixtures in a temporary directory under the repository path; tag `v1.7.0` was moved to `5ffbcb2` before any release existed. Workflow run `53280107474` then passed tests + build + publish (6m12s, success).
+- Published release: https://github.com/Slyde04/AutoClaudeContinue/releases/tag/v1.7.0 — **Latest**, non-draft, non-prerelease, published `2027-01-02T09:50:27Z`; `main` at `5ffbcb2`, annotated tag `v1.7.0` pushed (`a986f1c5d8482fde089f75a487c7230a6fe0f326`).
+- Published assets (from `gh release view` and unauthenticated `/releases/latest`):
+
+| Asset | Bytes | GitHub SHA-256 digest |
+| --- | ---: | --- |
+| `AutoClaudeContinue_1.7.0_x64-setup.exe` | 24,016,717 | `sha256:3968d85ad909e47c7505036aae1e811abdfbf9d6bc3e3956db6e2df000e32962` |
+| `AutoClaudeContinue-1.7.0-windows-x64.zip` | 25,002,227 | `sha256:8374d48e35910f3e93b5cf3a9052536a3db8708858d5650ee464cbdee5d697e7` |
+| `AutoClaudeContinue-1.7.0-source.zip` | 7,909,096 | `sha256:911b4d086585cbce78f9a13191000c81a30074c050317da5e5f3ba1db268e254` |
+
+- **Real autoupdate path verified** (`...\verify_real_update_170.py`, output `...\acc-real-update-verify-170.json`): `UpdateChecker(current_version="1.6.0")` returned `status="available"`, `latest_version="1.7.0"`, `asset_name="AutoClaudeContinue_1.7.0_x64-setup.exe"`, size 24,016,717, digest `sha256:3968…2962`; `download()` returned `status="ready"`, `downloaded=true` in 3.46 s, downloaded file 24,016,717 bytes with SHA-256 `3968d85a…2962` matching release digest, manifest written with version/asset/size/digest/release URL. `UpdateChecker(current_version="1.7.0")` returned `up_to_date`; `UpdateChecker(current_version="1.5.0")` also saw `available` for 1.7.0. Existing 1.5.0/1.6.0 builds with the in-app updater will offer 1.7.0 on the next background check (6-hour interval) or **Check for updates**; install still requires clicking **Update**, and live install/relaunch was not executed on the host app.
+- **CI vs local build:** GitHub Actions produced different binary sizes/digests than the local build; the published workflow artifacts and their GitHub digests were verified via the updater download above. Local build artifacts remain only in ignored build/dist folders and were not uploaded.
 
 ## 2026-12-31 Stage B queue, Stage C permission assistant, task-tray UI, and v1.6.0 release
 
