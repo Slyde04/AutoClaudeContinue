@@ -17,6 +17,7 @@ DEFAULT_TERMINAL_RESTORE_COMMAND = "opencode --session {session_id}"
 APP_TARGETS = ("claude", "chatgpt", "terminal", "auto")
 THEMES = ("dark", "light")
 UI_SCALES = (90, 100, 110, 125)
+FONT_FAMILIES = ("system", "opendyslexic")
 
 
 def default_data_dir() -> Path:
@@ -41,6 +42,7 @@ class Config:
     claude_dev_mode: bool = True
     theme: str = "dark"
     ui_scale: int = 100
+    font_family: str = "system"
     chat_name: str = ""
     poll_seconds: int = 900
     wake_early_seconds: int = 10
@@ -124,6 +126,9 @@ class Config:
         ui_scale = _as_int(self.ui_scale, 100)
         if ui_scale not in UI_SCALES:
             ui_scale = 100
+        font_family = _as_str(self.font_family, "system").strip().lower()
+        if font_family not in FONT_FAMILIES:
+            font_family = "system"
         raw_saved = self.saved_messages
         if not isinstance(raw_saved, (list, tuple)):
             raw_saved = ()
@@ -167,6 +172,7 @@ class Config:
             claude_dev_mode=_as_bool(self.claude_dev_mode, True),
             theme=theme,
             ui_scale=ui_scale,
+            font_family=font_family,
             chat_name=chat,
             poll_seconds=poll,
             wake_early_seconds=wake,

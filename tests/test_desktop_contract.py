@@ -418,6 +418,8 @@ class DesktopContractTests(unittest.TestCase):
             "clearPermissionHistory",
         ):
             self.assertIn(token, js)
+        self.assertIn('$("permission-meta-strip")', js)
+        self.assertIn("metaStrip.hidden =", js)
         self.assertIn("renderPermissionAssistant();", js)
         css = _css()
         for selector in (
@@ -432,6 +434,304 @@ class DesktopContractTests(unittest.TestCase):
             ".permission-foot",
         ):
             self.assertIn(selector, css)
+
+    def test_information_architecture_pages_and_navigation(self):
+        html = _html()
+        ids = _IdCollector()
+        ids.feed(html)
+        for page in ("home", "tasks", "settings", "about"):
+            self.assertIn(f"page-{page}", ids.ids)
+            self.assertIn(f'data-page="{page}"', html)
+            self.assertIn(f'id="page-{page}"', html)
+        self.assertNotIn('id="page-misc"', html)
+        self.assertNotIn('data-page="misc"', html)
+        # Home is the overview, Tasks/New task carry the primary workflow.
+        for required in (
+            "home-new-task",
+            "home-open-tasks",
+            "home-attention",
+            "home-queue-summary",
+            "queue-card",
+            "queue-form",
+            "queue-form-feedback",
+            "queue-advanced",
+            "settings-grid",
+            "font-segmented",
+            "page-about",
+            "update-card",
+        ):
+            self.assertIn(required, html)
+        js = _js()
+        for token in (
+            "PAGE_META",
+            "showPage",
+            'aria-current", "page"',
+            "page-${page}",
+            "renderQueue()",
+            "renderUpdate()",
+        ):
+            self.assertIn(token, js)
+        css = _css()
+        for selector in (
+            ".home-attention",
+            ".home-toolbar",
+            ".home-grid",
+            ".settings-grid",
+            ".quick-send-summary",
+            ".queue-form-actions",
+            ".activity-summary",
+        ):
+            self.assertIn(selector, css)
+
+    def test_font_preference_defaults_and_persistence(self):
+        html = _html()
+        js = _js()
+        css = _css()
+        config = (ROOT / "autoclaude_continue" / "config.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('data-font="system"', html)
+        self.assertIn('data-font="opendyslexic"', html)
+        self.assertIn('id="font-segmented"', html)
+        self.assertIn('FONT_FAMILIES = ("system", "opendyslexic")', config)
+        self.assertIn("font_family", config)
+        for token in (
+            "function applyFont",
+            "normalizeFont",
+            "document.documentElement.dataset.font",
+            "font_family",
+            "saveConfig({ font_family: value }",
+            "settingsSaved",
+            'button[data-font]',
+        ):
+            self.assertIn(token, js)
+        self.assertRegex(css, r'--font-body:\s*"Segoe UI"')
+        self.assertIn('html[data-font="opendyslexic"]', css)
+        self.assertIn('"OpenDyslexic3"', css)
+        # Logo must be contained, never cropped or given a decorative ring.
+        self.assertRegex(
+            css,
+            r"\.brand-logo\s*\{[^}]*object-fit:\s*contain",
+        )
+        self.assertNotIn(".creator-ring", css)
+
+    def test_switches_expose_role_checked_state_and_keyboard(self):
+        html = _html()
+        switches = []
+        for match in re.finditer(r"<button\b[^>]*>", html):
+            tag = match.group(0)
+            if 'role="switch"' in tag or 'class="switch' in tag or 'class="switch-label' in tag:
+                switches.append(tag)
+        self.assertGreaterEqual(len(switches), 11)
+        for tag in switches:
+            self.assertIn('role="switch"', tag)
+            self.assertRegex(tag, r'aria-checked="(?:true|false)"')
+            self.assertIn('type="button"', tag)
+        js = _js()
+        for token in (
+            "bindSwitchKeyboard",
+            'event.key !== " " && event.key !== "Enter"',
+            "event.preventDefault()",
+            "element.click()",
+            'setAttribute("aria-checked", state)',
+            "isSwitchOn",
+        ):
+            self.assertIn(token, js)
+
+    def test_segmented_controls_expose_pressed_state(self):
+        html = _html()
+        js = _js()
+        for token in (
+            'data-scale="100" class="is-active" aria-pressed="true"',
+            'data-scale="125" aria-pressed="false"',
+            'data-target="claude" class="is-active" aria-pressed="true"',
+            'data-target="auto" aria-pressed="false"',
+            'data-font="system" class="is-active" aria-pressed="true"',
+            'data-font="opendyslexic" aria-pressed="false"',
+        ):
+            self.assertIn(token, html)
+        for token in (
+            'button.setAttribute("aria-pressed", active ? "true" : "false");',
+            "applyScale",
+            "applyFont",
+            'document.querySelectorAll("[data-target]")',
+        ):
+            self.assertIn(token, js)
+        # Every segmented group in the HTML must use buttons carrying a state.
+        for group in (
+            "target-home",
+            "target-settings",
+            "scale-segmented",
+            "font-segmented",
+        ):
+            block = re.search(
+                rf'id="{group}"[^>]*>(.*?)</div>', html, re.DOTALL
+            )
+            self.assertIsNotNone(block, group)
+            buttons = re.findall(r"<button\b[^>]*>", block.group(1))
+            self.assertGreaterEqual(len(buttons), 2, group)
+            for tag in buttons:
+                self.assertIn('aria-pressed="', tag, f"{group}: {tag}")
+
+    def test_task_actions_are_state_dependent_and_hidden_without_task(self):
+        js = _js()
+        logic = (DESKTOP / "ui-logic.js").read_text(encoding="utf-8")
+        for token in (
+            "taskActionsFor",
+            "card.hidden = !task",
+            "actionArea.hidden = !task || allowed.size === 0",
+            "button.hidden = !visible",
+            "button.disabled = !visible",
+            "taskNextAction",
+        ):
+            self.assertIn(token, js)
+        self.assertIn("taskActionsFor", logic)
+        self.assertIn("TASK_ACTIONS_BY_STATUS", logic)
+        html = _html()
+        self.assertIn("task-actions", html)
+        self.assertIn('id="task-card"', html)
+
+    def test_form_text_inputs_are_left_aligned_and_chat_settings_wrap(self):
+        css = _css()
+        self.assertIn('.queue-field input.text-input[type="text"]', css)
+        self.assertIn('.permission-field input.text-input[type="text"]', css)
+        self.assertIn("text-align: left;", css)
+        self.assertIn(".settings-grid .chat-control", css)
+        self.assertIn("flex: 1 1 100%;", css)
+
+    def test_send_now_blocks_dry_run_pause_and_duplicate_actions(self):
+        js = _js()
+        for token in (
+            "sendBlockedReason",
+            "send.disabled = Boolean(blocked)",
+            "Dry run mode never sends. Turn off Dry run before sending.",
+            "Resume automation before sending.",
+            "currentSendDestination",
+            "It will be submitted once.",
+            "Send requested — watch the status panel for the result.",
+            "queueActionsPending",
+            "setQueueActionButtonsBusy",
+            "permissionBusy",
+            'if (ui.permissionBusy) return;',
+        ):
+            self.assertIn(token, js)
+
+    def test_queue_form_labels_inline_errors_and_dirty_handling(self):
+        html = _html()
+        ids = _IdCollector()
+        ids.feed(html)
+        for required in (
+            "queue-name-error",
+            "queue-prompt-error",
+            "queue-max-cont-error",
+            "queue-max-retries-error",
+            "queue-form-feedback",
+            "queue-attachment-list",
+            "queue-attachment-limits",
+        ):
+            self.assertIn(required, ids.ids)
+        self.assertRegex(html, r'<details id="queue-advanced"[^>]*>')
+        advanced_tag = re.search(r'<details id="queue-advanced"[^>]*>', html).group(0)
+        self.assertNotIn(" open", advanced_tag)
+        self.assertIn('aria-label="Message &amp; image prompt (Markdown supported)"', html)
+        self.assertIn('aria-label="Continuation message (optional)"', html)
+        self.assertIn("does not create a new chat", html)
+        self.assertIn("does not create a new chat", _js())
+        js = _js()
+        for token in (
+            "validateQueueForm",
+            "showQueueFormErrors",
+            "clearQueueFieldError",
+            "clearQueueFormErrors",
+            "firstInvalidQueueField",
+            "setQueueFormFeedback",
+            "queueFormDirty",
+            "isQueueFormDirty",
+            "aria-invalid",
+            "queueFormOpen",
+            "queue-advanced",
+            "scrollIntoView",
+            'nameInput.focus({ preventScroll: true })',
+            "queue-form-scroll",
+            "scrollArea.scrollTop = 0",
+            "Saving…",
+            "queueEditMetadata",
+            'badge.textContent = "Missing"',
+            'badge.textContent = "Unsupported"',
+            'badge.textContent = "Manual attach"',
+            "Pauses the task so you can attach it in the app.",
+        ):
+            self.assertIn(token, js)
+
+    def test_permission_observed_never_preselects_and_emergency_watching_only(self):
+        html = _html()
+        js = _js()
+        emergency_tag = re.search(r'<button[^>]*id="permission-emergency"[^>]*>', html).group(0)
+        self.assertIn(" hidden", emergency_tag)
+        self.assertIn("Never preselect a button label", js)
+        self.assertIn('select.value = ""', js)
+        self.assertIn("Choose exact button label", js)
+        self.assertIn("addButton.disabled = !select.value", js)
+        self.assertIn('emergency.hidden = permission.state !== "watching"', js)
+        self.assertIn('addButton.disabled = !event.target.value', js)
+        for token in (
+            "permission-setup",
+            "permission-preview-only",
+            "permission-observed",
+            "permission-rules-section",
+            "permission-history-section",
+        ):
+            self.assertIn(token, html)
+
+    def test_safe_dom_and_lightweight_css_constraints(self):
+        js = _js()
+        css = _css()
+        # Only clearing assignments or static inline SVG icons may use innerHTML.
+        for match in re.finditer(r"innerHTML\s*=\s*([^\n]*)", js):
+            value = match.group(1).strip()
+            if value == '"";':
+                continue
+            if value == "":
+                nxt = js[match.end() : match.end() + 80].lstrip()
+                self.assertTrue(nxt.startswith("'<svg"), nxt[:60])
+                continue
+            self.assertTrue(
+                value.startswith("'<svg") or value.startswith('"<svg'),
+                value[:80],
+            )
+        for forbidden in ("outerHTML", "insertAdjacentHTML", "document.write"):
+            self.assertNotIn(forbidden, js)
+        self.assertNotIn("backdrop-filter", css)
+        self.assertNotIn("will-change", css)
+        self.assertNotIn("https://cdn", css.lower())
+        self.assertIsNone(re.search(r"animation\s*:[^;]*\binfinite\b", css))
+        self.assertRegex(css, r"\.btn\s*\{[^}]*min-height:\s*36px")
+        # Switches, disclosure rows, attachment remove and check labels keep
+        # at least a 36px click target even when the visual is smaller.
+        self.assertRegex(
+            css, r"\.switch,\s*#detection-switch \.switch\s*\{[^}]*height:\s*36px"
+        )
+        self.assertRegex(css, r"\.attachment-remove\s*\{[^}]*width:\s*36px")
+        self.assertRegex(css, r"\.attachment-remove\s*\{[^}]*height:\s*36px")
+        self.assertRegex(
+            css,
+            r"\.queue-extra-details > summary\s*\{[^}]*min-height:\s*36px",
+        )
+        self.assertRegex(
+            css,
+            r"\.queue-details > summary,\s*\.queue-history > summary\s*\{[^}]*min-height:\s*36px",
+        )
+        self.assertRegex(css, r"\.permission-check\s*\{[^}]*min-height:\s*36px")
+        self.assertRegex(css, r"\.queue-check\s*\{[^}]*min-height:\s*36px")
+        self.assertRegex(
+            css, r"\.queue-form-scroll\s*\{[^}]*overflow-y:\s*auto"
+        )
+        self.assertRegex(css, r"\.queue-form\s*\{[^}]*max-height:")
+        self.assertNotRegex(css, r"\.queue-form-actions\s*\{[^}]*position:\s*sticky")
+        self.assertRegex(css, r"@media\s*\(prefers-reduced-motion:\s*reduce\)")
+        self.assertIn(":focus-visible", css)
+        # Task/queue inputs keep 36px+ controls and no heavy blur effects.
+        self.assertNotIn("filter: blur", css)
 
 
 if __name__ == "__main__":

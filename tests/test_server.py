@@ -231,13 +231,20 @@ class ServerTests(unittest.TestCase):
         status, payload = self.request(
             "POST",
             "/api/config",
-            {"theme": "light", "poll_seconds": 1800, "claude_dev_mode": False},
+            {
+                "theme": "light",
+                "poll_seconds": 1800,
+                "claude_dev_mode": False,
+                "font_family": "opendyslexic",
+            },
         )
         self.assertEqual(status, 200)
         self.assertEqual(payload["config"]["theme"], "light")
         self.assertEqual(payload["config"]["poll_seconds"], 1800)
+        self.assertEqual(payload["config"]["font_family"], "opendyslexic")
         self.assertFalse(payload["config"]["claude_dev_mode"])
         self.assertEqual(self.backend.hub.config.theme, "light")
+        self.assertEqual(self.backend.hub.config.font_family, "opendyslexic")
 
     def test_detection_and_send_commands_reach_the_backend(self):
         self.start()
@@ -752,6 +759,11 @@ class QueueApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(edit["job"]["prompt"], secret_prompt)
         self.assertEqual(edit["job"]["attachments"], [secret_path])
+        meta = edit["job"]["attachment_metadata"]
+        self.assertEqual(len(meta), 1)
+        self.assertFalse(meta[0]["exists"])
+        self.assertEqual(meta[0]["kind"], "document")
+        self.assertEqual(meta[0]["name"], "contract-secret.pdf")
         status, missing = self._request(port, "GET", "/api/queue/job?job_id=nope")
         self.assertEqual(status, 400)
         self.assertIn("Unknown job", missing["error"])
@@ -930,6 +942,33 @@ class QueueApiTests(unittest.TestCase):
                 if job["id"] == job_id
             )["manual_send_requested"]
         )
+
+        status, _ = self._request(port, "POST", "/api/automation", {"paused": False})
+        self.assertEqual(status, 200)
+        status, _ = self._request(port, "POST", "/api/config", {"dry_run": True})
+        self.assertEqual(status, 200)
+        status, blocked = self._request(
+            port, "POST", "/api/queue/action", {"action": "send_now", "job_id": job_id}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("dry run", blocked["error"].lower())
+        self.assertFalse(
+            next(
+                job
+                for job in self.backend.queue_snapshot()["jobs"]
+                if job["id"] == job_id
+            )["manual_send_requested"]
+        )
+        while not self.backend.automator.commands.empty():
+            self.backend.automator.commands.get_nowait()
+        before_message = self.backend.store.get().message
+        status, blocked = self._request(
+            port, "POST", "/api/send", {"message": "must not be queued"}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("dry run", blocked["error"].lower())
+        self.assertEqual(self.backend.store.get().message, before_message)
+        self.assertTrue(self.backend.automator.commands.empty())
 
     def test_queue_routes_require_api_token(self):
         port = self._serve()

@@ -482,6 +482,26 @@ class StageBQueueTests(unittest.TestCase):
         queue_events = [event for event in collected if event.get("type") == "queue"]
         self.assertTrue(queue_events)
         self.assertNotIn(f'"{secret}"', str(queue_events[-1]))
+        states = [event for event in collected if event.get("type") == "state"]
+        self.assertTrue(states)
+        self.assertEqual(states[-1]["state"], "dry_run")
+        self.assertIn("Preview only", states[-1]["detail"])
+
+    def test_dry_run_blocks_manual_send_request(self):
+        harness = QueueHarness(self.root, Config(dry_run=True))
+        adapters, claude, _ = self._adapters()
+        harness.automator._manual_send = True
+        harness.tick(adapters)
+        self.assertEqual(claude.sent, 0)
+        self.assertEqual(claude.module.focus_calls, 0)
+        self.assertEqual(claude.selections, [])
+        collected: list[dict] = []
+        while not harness.events.empty():
+            collected.append(harness.events.get_nowait())
+        states = [event for event in collected if event.get("type") == "state"]
+        self.assertTrue(states)
+        self.assertEqual(states[-1]["state"], "dry_run")
+        self.assertIn("Preview only", states[-1]["detail"])
 
     def test_bounded_retries_with_circuit_breaker(self):
         harness = QueueHarness(self.root, Config(queue_auto_advance=True))

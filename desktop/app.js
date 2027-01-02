@@ -5,10 +5,12 @@
 
   const TAURI = window.__TAURI__;
   const invoke = TAURI && TAURI.core ? TAURI.core.invoke : null;
+  const ACCLogic = window.ACCLogic || {};
 
   const STATE_LABELS = {
     starting: "Starting",
     disabled: "Detection paused",
+    dry_run: "Dry run",
     waiting: "Waiting",
     sending: "Sending",
     sent: "Submitted",
@@ -143,13 +145,17 @@
     circuits: {},
   };
 
-  const PAGE_META = {
+  const PAGE_META = ACCLogic.PAGE_META || {
     home: [
       "Home",
-      "Check window status, wait out limits, then send your message.",
+      "Is automation running, what task is active, and what happens next?",
     ],
-    settings: ["Settings", "Everything the app does, and when it does it."],
-    misc: ["Misc", "About the app, its creator, and the license."],
+    tasks: ["Tasks", "Create, order, and manage the tasks the app will send."],
+    settings: [
+      "Settings",
+      "Target, timing, safety, and accessibility preferences.",
+    ],
+    about: ["About", "Updates, app files, license, and creator links."],
   };
 
   const APP_LABELS = {
@@ -163,7 +169,7 @@
   const ui = {
     apiBase: "",
     token: "",
-    version: "1.6.0",
+    version: "1.7.0",
     config: null,
     state: null,
     activity: [],
@@ -194,9 +200,16 @@
     lastQueueKey: "",
     lastQueuePlanKey: "",
     queueFormOpen: false,
+    queueFormInitial: null,
+    queueFormDirty: false,
+    queueSubmitting: false,
+    queueActionsPending: new Set(),
     queueEditAttachments: [],
+    queueEditMetadata: [],
+    lastHomeKey: "",
     queueDragJobId: "",
     permission: null,
+    permissionBusy: false,
     permissionTargets: [],
     lastPermissionObservedKey: "",
     lastPermissionRulesKey: "",
@@ -216,6 +229,11 @@
   const thumbPending = new Map();
 
   const $ = (id) => document.getElementById(id);
+
+  function setText(id, text) {
+    const element = $(id);
+    if (element) element.textContent = text;
+  }
 
   function dotClass(color) {
     return `dot-${["green", "orange", "red", "blue", "gray"].includes(color) ? color : "gray"}`;
@@ -796,6 +814,7 @@
 
     applyTheme(ui.config.theme || "dark", false);
     applyScale(ui.config.ui_scale || 100, false);
+    applyFont(ui.config.font_family || "system", false);
     renderConfig(ui.config);
     renderState(ui.state);
     renderRunState();
@@ -1016,6 +1035,12 @@
       if (Number(previous.ui_scale) !== Number(next.ui_scale)) {
         applyScale(next.ui_scale || 100, false);
       }
+      if (
+        String(previous.font_family || "system") !==
+        String(next.font_family || "system")
+      ) {
+        applyFont(next.font_family || "system", false);
+      }
       if (Boolean(previous.minimize_to_tray) !== Boolean(next.minimize_to_tray)) {
         setCloseToTray(next.minimize_to_tray !== false);
       }
@@ -1091,10 +1116,9 @@
     const preserveFocus = options.preserveFocus !== false;
 
     document.querySelectorAll("[data-target]").forEach((button) => {
-      button.classList.toggle(
-        "is-active",
-        button.dataset.target === (config.app_target || "claude"),
-      );
+      const active = button.dataset.target === (config.app_target || "claude");
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
     });
 
     const terminalTarget = (config.app_target || "claude") === "terminal";
@@ -1180,11 +1204,13 @@
     );
 
     document.querySelectorAll("[data-scale]").forEach((button) => {
-      button.classList.toggle(
-        "is-active",
-        Number(button.dataset.scale) === Number(config.ui_scale || 100),
-      );
+      const active =
+        Number(button.dataset.scale) === Number(config.ui_scale || 100);
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
     });
+
+    applyFont(config.font_family || "system", false);
 
     if (invoke) {
       invoke("set_tray_detection", {
@@ -1226,10 +1252,38 @@
     }
     const send = $("send-now");
     if (send && !ui.sendPending) {
-      send.title = paused
-        ? "Resume automation before sending."
-        : "Submits your message now.";
+      const blocked = sendBlockedReason();
+      send.disabled = Boolean(blocked);
+      send.title = blocked || "Submits your message now.";
     }
+  }
+
+  function sendBlockedReason() {
+    if (ui.config && ui.config.automation_paused) {
+      return "Resume automation before sending.";
+    }
+    if (ui.config && ui.config.dry_run) {
+      return "Dry run mode never sends. Turn off Dry run before sending.";
+    }
+    return "";
+  }
+
+  function currentSendDestination() {
+    const target = String((ui.config && ui.config.app_target) || "claude")
+      .trim()
+      .toLowerCase();
+    const label =
+      target === "auto" ? "the selected app" : APP_LABELS[target] || target;
+    if (target === "terminal") {
+      const tab = String((ui.config && ui.config.terminal_tab) || "").trim();
+      return tab
+        ? `${label} — terminal tab "${tab}"`
+        : `${label} — active terminal tab`;
+    }
+    const chat = String((ui.config && ui.config.chat_name) || "").trim();
+    return chat
+      ? `${label} — chat "${chat}"`
+      : `${label} — currently open chat`;
   }
 
   function renderProviderNote() {
@@ -1533,10 +1587,17 @@
         badge.textContent = "Missing";
         badge.classList.add("is-warn");
         subText = "File not found on disk.";
-      } else if (!supported) {
+      } else if (
+        kind === "unsupported" ||
+        provider === "terminal" ||
+        (isImage && !supported)
+      ) {
         badge.textContent = "Unsupported";
         badge.classList.add("is-warn");
-        subText = "This file type cannot be attached automatically.";
+        subText =
+          provider === "terminal"
+            ? "Terminal agents cannot receive attachments. Enable file paths in prompt instead."
+            : "This file type cannot be attached.";
       } else if (isImage) {
         const native = capability.images !== false;
         badge.textContent = native ? "Image" : "Manual attach";
@@ -1626,6 +1687,7 @@
     }
     tickCountdown();
     scheduleCountdown();
+    renderHomeOverview();
   }
 
   function shortHash(value) {
@@ -1645,41 +1707,19 @@
   }
 
   function taskNextAction(task, active, paused) {
-    const status = String((task && task.status) || "");
-    if (paused && active) {
-      return "Automation paused — resume automation before continuing.";
+    if (typeof ACCLogic.taskNextAction === "function") {
+      return ACCLogic.taskNextAction(task, active, paused);
     }
-    switch (status) {
-      case "draft":
-      case "queued":
-        return "Waiting for the scheduler.";
-      case "waiting_for_limit":
-        return "Waiting for the rate-limit window to reset.";
-      case "ready":
-        return "Ready to send when the target app is idle.";
-      case "sending":
-        return "Confirming the submission — do not interact with the app.";
-      case "submitted_unconfirmed":
-        return "Submission unconfirmed — review the chat before resuming.";
-      case "submitted_confirmed":
-      case "waiting_for_response":
-        return "Waiting for the agent to finish responding.";
-      case "response_complete":
-        return "Review the response, then mark complete.";
-      case "needs_user_review":
-        return task && task.resume_requires_opt_in
-          ? "Review required — resume reviewed, mark complete, or cancel."
-          : "Review required, then resume, mark complete, or cancel.";
-      case "paused":
-        return "Paused — use Resume reviewed when you are ready.";
-      case "failed":
-        return "Failed — resume reviewed or cancel.";
-      case "cancelled":
-        return "Cancelled — no further action.";
-      default:
-        return "No active task.";
-    }
+    return "No active task.";
   }
+
+  const TASK_ACTION_BUTTONS = [
+    { key: "pause", id: "task-action-pause" },
+    { key: "takeover", id: "task-action-takeover" },
+    { key: "complete", id: "task-action-complete" },
+    { key: "cancel", id: "task-action-cancel" },
+    { key: "resume", id: "task-action-resume" },
+  ];
 
   function renderRunState() {
     const runState = ui.runState || { active_task_id: null, tasks: [] };
@@ -1687,6 +1727,7 @@
       runState.active_task_id,
       runState.tasks,
       Boolean(ui.config && ui.config.automation_paused),
+      ui.identityNotice,
     ]);
     if (key === ui.lastRunStateKey) return;
     ui.lastRunStateKey = key;
@@ -1697,6 +1738,8 @@
     const label = task
       ? TASK_STATUS_LABELS[status] || titleCase(status)
       : "Idle";
+    const card = $("task-card");
+    if (card) card.hidden = !task;
     const pill = $("task-card-status");
     if (pill) {
       pill.textContent = label;
@@ -1708,10 +1751,6 @@
         ? `${active ? "Active task" : "Latest task"} · ${shortHash(task.id)}`
         : "No active task";
     }
-    const setText = (id, text) => {
-      const element = $(id);
-      if (element) element.textContent = text;
-    };
     setText(
       "task-card-provider",
       task ? APP_LABELS[String(task.provider || "").toLowerCase()] || task.provider || "—" : "—",
@@ -1732,20 +1771,21 @@
     }
     setText("task-card-reason", reason);
 
-    const buttons = {
-      "task-action-pause": Boolean(task) && !["paused", "cancelled", "response_complete"].includes(status),
-      "task-action-takeover": Boolean(task) && !["paused", "cancelled", "response_complete"].includes(status),
-      "task-action-complete": Boolean(task) && !["response_complete", "cancelled"].includes(status),
-      "task-action-cancel": Boolean(task) && !["response_complete", "cancelled"].includes(status),
-      "task-action-resume": Boolean(task) && ["needs_user_review", "paused", "failed"].includes(status),
-    };
-    Object.entries(buttons).forEach(([id, enabled]) => {
+    const actions =
+      typeof ACCLogic.taskActionsFor === "function"
+        ? ACCLogic.taskActionsFor(status, Boolean(task))
+        : [];
+    const allowed = new Set(actions.map((action) => action.key));
+    const actionArea = card ? card.querySelector(".task-actions") : null;
+    TASK_ACTION_BUTTONS.forEach(({ key: actionKey, id }) => {
       const button = $(id);
-      if (button) {
-        button.disabled = !enabled;
-        button.hidden = !task;
-      }
+      if (!button) return;
+      const visible = Boolean(task) && allowed.has(actionKey);
+      button.hidden = !visible;
+      button.disabled = !visible;
     });
+    if (actionArea) actionArea.hidden = !task || allowed.size === 0;
+    renderHomeOverview();
   }
 
   async function taskAction(action) {
@@ -1762,6 +1802,114 @@
       showToast(`Task ${String(action).replace(/_/g, " ")} requested.`);
     } catch (error) {
       showToast(`Could not update the task: ${error.message}`, true);
+    }
+  }
+
+  const HOME_ATTENTION_ACTIONS = {
+    disabled: { action: "detection-on", label: "Turn detection on" },
+    error: { action: "check-status", label: "Check status" },
+    not_found: { action: "check-status", label: "Check status" },
+    not_ready: { action: "check-status", label: "Check status" },
+    unverified: { action: "confirm-identity", label: "Confirm window identity" },
+    needs_review: { action: "open-tasks", label: "Open tasks" },
+    possible_limit: { action: "check-status", label: "Check status" },
+    paused: { action: "open-tasks", label: "Open tasks" },
+  };
+
+  function renderHomeOverview() {
+    if (!ui.config) return;
+    const state = ui.state || {};
+    const paused = Boolean(ui.config.automation_paused);
+    const dryRun = Boolean(ui.config.dry_run);
+    const queue = ui.queue || EMPTY_QUEUE;
+    const jobs = sortedQueueJobs();
+    const activeJob =
+      jobs.find((job) => job && job.status === "sending") ||
+      jobs.find((job) => job && QUEUE_ACTIVE_STATUSES.has(job.status)) ||
+      null;
+
+    const summary =
+      typeof ACCLogic.queueSummaryText === "function"
+        ? ACCLogic.queueSummaryText(jobs, {
+            paused,
+            dryRun,
+            awaitingAdvance: queue.awaiting_advance,
+            orderPolicy:
+              (ui.config && ui.config.queue_order) ||
+              queue.order_policy ||
+              "sequential",
+          })
+        : "No tasks yet. Create a task to choose what to send and where.";
+    setText("home-queue-summary", summary);
+    setText(
+      "home-queue-active",
+      activeJob
+        ? `${activeJob.name || "Task"} · ${
+            QUEUE_STATUS_LABELS[activeJob.status] ||
+            titleCase(activeJob.status || "")
+          }`
+        : "None",
+    );
+    setText(
+      "home-queued-count",
+      String(jobs.filter((job) => job && job.status === "queued").length),
+    );
+    setText("home-queue-mode", paused ? "Paused" : dryRun ? "Dry run" : "Normal");
+
+    const badgeText = paused
+      ? "Automation paused"
+      : !ui.bootstrapDone
+        ? "Connecting to automation…"
+        : dryRun
+          ? "Dry run mode · never sends"
+          : `Connected · ${STATE_LABELS[state.state] || "Monitoring"}`;
+    setText("header-badge-text", badgeText);
+
+    const identityButton = $("identity-confirm");
+    if (identityButton) identityButton.hidden = state.state !== "unverified";
+
+    const attention = $("home-attention");
+    if (!attention) return;
+    const info =
+      paused || state.state === "starting"
+        ? null
+        : HOME_ATTENTION_ACTIONS[state.state] || null;
+    if (!info) {
+      attention.hidden = true;
+      attention.dataset.action = "";
+      return;
+    }
+    const guidance =
+      typeof ACCLogic.attentionGuidance === "function"
+        ? ACCLogic.attentionGuidance(state, paused)
+        : "";
+    let title = "Needs attention";
+    if (state.state === "disabled") title = "Detection is off";
+    if (state.state === "unverified") title = "Window identity unverified";
+    if (state.state === "needs_review") title = "Review required";
+    if (state.state === "possible_limit") title = "Possible limit";
+    if (state.state === "not_found") title = "Target app not open";
+    if (state.state === "not_ready") title = "Target app not readable";
+    if (state.state === "paused") title = "Task paused";
+    attention.dataset.action = info.action;
+    setText("home-attention-title", title);
+    setText("home-attention-text", guidance);
+    const actionButton = $("home-attention-action");
+    if (actionButton) actionButton.textContent = info.label;
+    attention.hidden = false;
+  }
+
+  async function handleHomeAttentionAction() {
+    const panel = $("home-attention");
+    const action = panel && panel.dataset.action;
+    if (action === "detection-on") {
+      await setDetection(true);
+    } else if (action === "confirm-identity") {
+      await confirmIdentity();
+    } else if (action === "open-tasks") {
+      showPage("tasks");
+    } else if (action === "check-status") {
+      await checkStatus();
     }
   }
 
@@ -1947,6 +2095,7 @@
     }
     renderQueueList();
     renderQueuePlan();
+    renderHomeOverview();
   }
 
   function renderQueueList() {
@@ -1956,13 +2105,18 @@
     const jobs = sortedQueueJobs();
     const paused = Boolean(ui.config && ui.config.automation_paused);
     const dryRun = Boolean(ui.config && ui.config.dry_run);
+    const orderPolicy =
+      (ui.config && ui.config.queue_order) ||
+      queue.order_policy ||
+      "sequential";
+    const strictOrder = orderPolicy !== "eligible_first";
     const key = JSON.stringify([
       jobs,
       paused,
       dryRun,
       queue.awaiting_advance,
       queue.advance_gate_job_id,
-      ui.config ? ui.config.queue_order : "",
+      orderPolicy,
     ]);
     if (key === ui.lastQueueKey) return;
     ui.lastQueueKey = key;
@@ -1970,29 +2124,33 @@
     const activeCount = jobs.filter((job) =>
       QUEUE_ACTIVE_STATUSES.has(job.status),
     ).length;
-    const summaryParts = [
-      `${jobs.length} task${jobs.length === 1 ? "" : "s"}`,
-    ];
-    if (activeCount) summaryParts.push(`${activeCount} active`);
-    if (paused) summaryParts.push("automation paused");
-    else if (dryRun) summaryParts.push("dry run");
-    if (queue.awaiting_advance) summaryParts.push("holding for auto-advance");
-    const strictOrder =
-      !ui.config || ui.config.queue_order !== "eligible_first";
-    const orderLabel = strictOrder ? "strict sequential" : "eligible task first";
-    summaryParts.push(`order: ${orderLabel}`);
-    if (jobs.length && strictOrder) summaryParts.push("top task runs first");
-    $("queue-summary").textContent = jobs.length
-      ? summaryParts.join(" · ")
-      : "No tasks yet. Press New to create a task card.";
+    $("queue-summary").textContent =
+      typeof ACCLogic.queueSummaryText === "function"
+        ? ACCLogic.queueSummaryText(jobs, {
+            paused,
+            dryRun,
+            awaitingAdvance: queue.awaiting_advance,
+            orderPolicy,
+          })
+        : jobs.length
+          ? `${jobs.length} task${jobs.length === 1 ? "" : "s"}`
+          : "No tasks yet. Create a task to choose what to send and where.";
+
     const priorityHint = $("queue-priority-hint");
     if (priorityHint) {
-      priorityHint.textContent = "Drag cards to reorder — ";
-      const priorityStrong = document.createElement("strong");
-      priorityStrong.textContent = strictOrder
-        ? "top task runs first"
-        : "first eligible task runs first";
-      priorityHint.appendChild(priorityStrong);
+      const showHint = jobs.length > 1;
+      priorityHint.hidden = !showHint;
+      priorityHint.textContent = "";
+      if (showHint) {
+        priorityHint.appendChild(
+          document.createTextNode("Up/Down or drag to reorder — "),
+        );
+        const priorityStrong = document.createElement("strong");
+        priorityStrong.textContent = strictOrder
+          ? "top task runs first"
+          : "first eligible task runs first";
+        priorityHint.appendChild(priorityStrong);
+      }
     }
 
     const pill = $("queue-status-pill");
@@ -2048,14 +2206,23 @@
     if (!jobs.length) {
       const empty = document.createElement("div");
       empty.className = "queue-empty";
-      empty.textContent =
-        "No tasks yet. Press New to create a task card with a message, image prompt, and destination chat.";
+      const title = document.createElement("strong");
+      title.textContent = "No tasks yet";
+      const copy = document.createElement("p");
+      copy.textContent =
+        "Create your first task to choose what to send, where it goes, and when it runs. Nothing is sent until you create and enable a task.";
+      const create = document.createElement("button");
+      create.type = "button";
+      create.className = "btn btn-primary btn-small";
+      create.dataset.queueAction = "new";
+      create.textContent = "New task";
+      empty.append(title, copy, create);
       list.appendChild(empty);
       return;
     }
     jobs.forEach((job, index) => {
       list.appendChild(
-        queueJobRow(job, index, jobs.length, paused, dryRun),
+        queueJobRow(job, index, jobs.length, paused, dryRun, strictOrder),
       );
     });
   }
@@ -2073,15 +2240,131 @@
     return item;
   }
 
-  function queueActionButton(label, className, handler, options = {}) {
+  function queueActionButton(label, className, action, job, options = {}) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = `btn btn-small ${className}`;
     button.textContent = label;
     if (options.title) button.title = options.title;
+    if (options.ariaLabel) button.setAttribute("aria-label", options.ariaLabel);
     if (options.disabled) button.disabled = true;
-    button.addEventListener("click", handler);
+    button.dataset.queueAction = action;
+    if (job && job.id) button.dataset.jobId = job.id;
+    if (options.direction) button.dataset.direction = options.direction;
     return button;
+  }
+
+  function queueActionPlanFor(job, index, total, paused, dryRun) {
+    if (typeof ACCLogic.queueJobActionPlan === "function") {
+      return ACCLogic.queueJobActionPlan(job, {
+        paused,
+        dryRun,
+        index,
+        total,
+      });
+    }
+    return { quick: [], more: [], danger: [] };
+  }
+
+  async function onQueueListClick(event) {
+    const button =
+      event.target && event.target.closest
+        ? event.target.closest("button[data-queue-action]")
+        : null;
+    if (!button) return;
+    const action = button.dataset.queueAction || "";
+    if (action === "new") {
+      openQueueForm(null);
+      return;
+    }
+    const jobId = button.dataset.jobId || "";
+    const job = sortedQueueJobs().find((item) => item && item.id === jobId);
+    if (!job) {
+      showToast("That task is no longer in the task tray.", true);
+      return;
+    }
+    const name = job.name || "Untitled task";
+    const paused = Boolean(ui.config && ui.config.automation_paused);
+    const dryRun = Boolean(ui.config && ui.config.dry_run);
+    const strictOrder =
+      !ui.config || ui.config.queue_order !== "eligible_first";
+
+    if (action === "edit") {
+      editQueueJob(jobId);
+      return;
+    }
+    if (action === "duplicate") {
+      queueJobAction("duplicate", jobId, {}, { toast: "Task duplicated as a draft." });
+      return;
+    }
+    if (action === "reorder") {
+      const direction = button.dataset.direction === "down" ? "down" : "up";
+      queueJobAction(
+        "reorder",
+        jobId,
+        { direction },
+        {
+          toast: strictOrder
+            ? "Task priority updated — top task runs first."
+            : "Task priority updated — first eligible task runs first.",
+        },
+      );
+      return;
+    }
+    if (action === "send_now") {
+      if (paused) {
+        showToast("Resume automation before sending a task.", true);
+        return;
+      }
+      if (dryRun) {
+        showToast("Dry run mode never sends.", true);
+        return;
+      }
+      const message = `Send "${name}" now? This submits the prompt to ${queueProviderLabel(job.provider)} — ${queueDestination(job)}.`;
+      if (!window.confirm(message)) return;
+      queueJobAction("send_now", jobId, {}, { toast: "Task send requested." });
+      return;
+    }
+    if (action === "pause") {
+      queueJobAction("pause", jobId, {}, { toast: "Task paused." });
+      return;
+    }
+    if (action === "resume") {
+      queueJobAction("resume", jobId, {}, { toast: "Task resumed." });
+      return;
+    }
+    if (action === "complete") {
+      if (
+        !window.confirm(
+          `Mark "${name}" complete? Completed tasks cannot be resumed.`,
+        )
+      ) {
+        return;
+      }
+      queueJobAction("complete", jobId, {}, { toast: "Task marked complete." });
+      return;
+    }
+    if (action === "cancel") {
+      if (
+        !window.confirm(
+          `Cancel "${name}"? Cancelled tasks cannot be resumed.`,
+        )
+      ) {
+        return;
+      }
+      queueJobAction("cancel", jobId, {}, { toast: "Task cancelled." });
+      return;
+    }
+    if (action === "delete") {
+      if (
+        !window.confirm(
+          `Delete "${name}" from the task tray? This also removes its stored prompt and attachment list.`,
+        )
+      ) {
+        return;
+      }
+      queueJobAction("delete", jobId, {}, { toast: "Task deleted." });
+    }
   }
 
   function clearQueueDropMarkers() {
@@ -2147,7 +2430,7 @@
     );
   }
 
-  function queueJobRow(job, index, total, paused, dryRun) {
+  function queueJobRow(job, index, total, paused, dryRun, strictOrder) {
     const status = String(job.status || "draft");
     const name = job.name || "Untitled task";
     const article = document.createElement("article");
@@ -2190,7 +2473,7 @@
     orderBadge.className = "queue-order-badge";
     orderBadge.textContent = String(index + 1);
     orderBadge.title =
-      index === 0
+      index === 0 && strictOrder
         ? "Priority 1 — runs first"
         : `Priority ${index + 1}`;
     const title = document.createElement("strong");
@@ -2198,7 +2481,7 @@
     title.textContent = name;
     title.title = name;
     titleWrap.append(dragHandle, orderBadge, title);
-    if (index === 0) {
+    if (index === 0 && strictOrder && total > 1) {
       const firstBadge = document.createElement("span");
       firstBadge.className = "queue-first-badge";
       firstBadge.textContent = "Runs first";
@@ -2209,15 +2492,95 @@
     pill.textContent = QUEUE_STATUS_LABELS[status] || titleCase(status);
     header.append(titleWrap, pill);
 
+    const summary = document.createElement("div");
+    summary.className = "queue-item-summary";
+    const providerChip = document.createElement("span");
+    providerChip.className = "queue-chip";
+    providerChip.textContent = queueProviderLabel(job.provider);
+    const destinationChip = document.createElement("span");
+    destinationChip.className = "queue-chip queue-destination";
+    destinationChip.textContent = `Destination: ${queueDestination(job)}`;
+    summary.append(providerChip, destinationChip);
+
+    const nextStep = document.createElement("p");
+    nextStep.className = "queue-next-step";
+    nextStep.textContent =
+      typeof ACCLogic.queueNextStep === "function"
+        ? ACCLogic.queueNextStep(job, paused, dryRun)
+        : "";
+    article.append(header, summary, nextStep);
+
+    const plan = queueActionPlanFor(job, index, total, paused, dryRun);
+    const actions = document.createElement("div");
+    actions.className = "queue-item-actions";
+
+    plan.quick.forEach((item) => {
+      actions.appendChild(
+        queueActionButton(item.label, item.className, item.action, job, {
+          direction: item.direction,
+          disabled: item.disabled,
+          title: item.ariaLabel,
+          ariaLabel: `${item.ariaLabel}: ${name}`,
+        }),
+      );
+    });
+
+    if (plan.more.length) {
+      const moreDetails = document.createElement("details");
+      moreDetails.className = "queue-menu queue-more";
+      const moreSummary = document.createElement("summary");
+      moreSummary.textContent = "More";
+      const moreBody = document.createElement("div");
+      moreBody.className = "queue-menu-body";
+      plan.more.forEach((item) => {
+        moreBody.appendChild(
+          queueActionButton(item.label, item.className, item.action, job, {
+            disabled: item.disabled,
+            title: item.title,
+          }),
+        );
+      });
+      moreDetails.append(moreSummary, moreBody);
+      actions.appendChild(moreDetails);
+    }
+
+    if (plan.danger.length) {
+      const dangerDetails = document.createElement("details");
+      dangerDetails.className = "queue-menu queue-danger";
+      const dangerSummary = document.createElement("summary");
+      dangerSummary.textContent = "Danger zone";
+      const dangerBody = document.createElement("div");
+      dangerBody.className = "queue-menu-body";
+      plan.danger.forEach((item) => {
+        dangerBody.appendChild(
+          queueActionButton(item.label, item.className, item.action, job, {
+            disabled: item.disabled,
+            title: item.title,
+          }),
+        );
+      });
+      dangerDetails.append(dangerSummary, dangerBody);
+      actions.appendChild(dangerDetails);
+    }
+    article.appendChild(actions);
+
+    const details = document.createElement("details");
+    details.className = "queue-details";
+    const detailsSummary = document.createElement("summary");
+    detailsSummary.textContent = "Details";
     const meta = document.createElement("div");
-    meta.className = "queue-item-meta";
+    meta.className = "queue-meta-strip";
+    const promptLabelText = String(job.prompt_label || "")
+      .trim()
+      .replace(/^Prompt\s+/i, "");
     meta.append(
       queueMetaItem("Provider", queueProviderLabel(job.provider)),
       queueMetaItem("Destination", queueDestination(job)),
       queueMetaItem(
         "Prompt",
-        job.prompt_label ||
-          `Prompt ${shortHash(job.prompt_hash)}`,
+        promptLabelText
+          ? `Prompt ${promptLabelText}`
+          : `Prompt ${shortHash(job.prompt_hash)}`,
       ),
       queueMetaItem(
         "Attachments",
@@ -2244,23 +2607,23 @@
         `${Number(job.submissions) || 0} · ${continuationText} · retries ${retryText}`,
       ),
     );
-
-    article.append(header, meta);
+    details.append(detailsSummary, meta);
 
     const reason = String(job.last_reason || "").trim();
     if (reason) {
       const reasonNode = document.createElement("p");
       reasonNode.className = "queue-item-reason muted-note";
       reasonNode.textContent = `${reason} · ${formatQueueTime(job.last_transition_at)}`;
-      article.appendChild(reasonNode);
+      details.appendChild(reasonNode);
     }
+    article.appendChild(details);
 
     const history = Array.isArray(job.history) ? job.history : [];
     if (history.length) {
-      const details = document.createElement("details");
-      details.className = "queue-history";
-      const summary = document.createElement("summary");
-      summary.textContent = `Audit history (${history.length})`;
+      const historyDetails = document.createElement("details");
+      historyDetails.className = "queue-history";
+      const historySummary = document.createElement("summary");
+      historySummary.textContent = `History (${history.length})`;
       const listNode = document.createElement("ol");
       listNode.className = "queue-history-list";
       history.slice(-20).forEach((entry) => {
@@ -2270,106 +2633,9 @@
         row.textContent = `${formatQueueTime(entry.at)} · ${from}${entry.to || ""}${entry.reason ? ` · ${entry.reason}` : ""}`;
         listNode.appendChild(row);
       });
-      details.append(summary, listNode);
-      article.appendChild(details);
+      historyDetails.append(historySummary, listNode);
+      article.appendChild(historyDetails);
     }
-
-    const actions = document.createElement("div");
-    actions.className = "queue-item-actions";
-    actions.append(
-      queueActionButton(
-        "Up",
-        "btn-ghost btn-tiny",
-        () =>
-          queueJobAction("reorder", job.id, { direction: "up" }),
-        { disabled: index === 0, title: "Move up" },
-      ),
-      queueActionButton(
-        "Down",
-        "btn-ghost btn-tiny",
-        () =>
-          queueJobAction("reorder", job.id, { direction: "down" }),
-        { disabled: index === total - 1, title: "Move down" },
-      ),
-      queueActionButton("Edit", "btn-outline", () => editQueueJob(job.id), {
-        disabled: status === "sending",
-      }),
-      queueActionButton("Duplicate", "btn-soft", () =>
-        queueJobAction("duplicate", job.id, {}, { toast: "Job duplicated as a draft." }),
-      ),
-    );
-    if (QUEUE_SENDABLE_STATUSES.has(status)) {
-      const blocked = paused || dryRun;
-      actions.appendChild(
-        queueActionButton(
-          "Send now",
-          "btn-primary",
-          () => {
-            const message = `Send "${name}" now? This submits the prompt to ${queueProviderLabel(job.provider)} — ${queueDestination(job)}.`;
-            if (!window.confirm(message)) return;
-            queueJobAction("send_now", job.id, {}, { toast: "Job send requested." });
-          },
-          {
-            disabled: blocked,
-            title: paused
-              ? "Resume automation first."
-              : dryRun
-                ? "Dry run mode never sends."
-                : "Submit this job now.",
-          },
-        ),
-      );
-    }
-    if (
-      ["draft", "queued", "waiting_limit", "waiting_response", "ready", "needs_review", "failed"].includes(
-        status,
-      )
-    ) {
-      actions.appendChild(
-        queueActionButton("Pause", "btn-outline", () =>
-          queueJobAction("pause", job.id, {}, { toast: "Job paused." }),
-        ),
-      );
-    }
-    if (["draft", "paused", "needs_review", "failed"].includes(status)) {
-      actions.appendChild(
-        queueActionButton("Resume", "btn-primary", () =>
-          queueJobAction("resume", job.id, {}, { toast: "Job resumed." }),
-        ),
-      );
-    }
-    if (status !== "completed" && status !== "cancelled") {
-      actions.append(
-        queueActionButton(
-          "Mark complete",
-          "btn-soft",
-          () => {
-            if (!window.confirm(`Mark "${name}" complete? Completed jobs cannot be resumed.`)) return;
-            queueJobAction("complete", job.id, {}, { toast: "Job marked complete." });
-          },
-        ),
-        queueActionButton(
-          "Cancel",
-          "btn-danger-soft",
-          () => {
-            if (!window.confirm(`Cancel "${name}"? Cancelled jobs cannot be resumed.`)) return;
-            queueJobAction("cancel", job.id, {}, { toast: "Job cancelled." });
-          },
-        ),
-      );
-    }
-    actions.appendChild(
-      queueActionButton(
-        "Delete",
-        "btn-ghost btn-tiny",
-        () => {
-          if (!window.confirm(`Delete "${name}" from the queue? This also removes its stored prompt and attachment list.`)) return;
-          queueJobAction("delete", job.id, {}, { toast: "Job deleted." });
-        },
-        { disabled: status === "sending" },
-      ),
-    );
-    article.appendChild(actions);
     return article;
   }
 
@@ -2399,7 +2665,31 @@
     panel.append(label, detail, note);
   }
 
+  function setQueueActionButtonsBusy(action, jobId, busy) {
+    document.querySelectorAll("button[data-queue-action]").forEach((button) => {
+      if (
+        button.dataset.queueAction !== action ||
+        (button.dataset.jobId || "") !== (jobId || "")
+      ) {
+        return;
+      }
+      if (busy) {
+        if (!button.disabled) {
+          button.dataset.busyDisabled = "1";
+          button.disabled = true;
+        }
+      } else if (button.dataset.busyDisabled === "1") {
+        delete button.dataset.busyDisabled;
+        button.disabled = false;
+      }
+    });
+  }
+
   async function queueJobAction(action, jobId, extra = {}, options = {}) {
+    const key = `${action}:${jobId || ""}`;
+    if (ui.queueActionsPending.has(key)) return null;
+    ui.queueActionsPending.add(key);
+    setQueueActionButtonsBusy(action, jobId, true);
     const body = { action, ...extra };
     if (jobId) body.job_id = jobId;
     try {
@@ -2416,6 +2706,9 @@
     } catch (error) {
       showToast(`Could not update the queue: ${error.message}`, true);
       return null;
+    } finally {
+      ui.queueActionsPending.delete(key);
+      setQueueActionButtonsBusy(action, jobId, false);
     }
   }
 
@@ -2435,7 +2728,119 @@
   }
 
   const QUEUE_CHAT_DEFAULT_HINT =
-    "Pick an existing chat name, or leave it empty to use whichever chat is open when the task runs (open a new chat in the app first).";
+    "Leave empty to use whichever chat is already open in the provider app when the task runs. AutoClaudeContinue does not create a new chat — open one in the provider app first if you want a fresh chat.";
+
+  const QUEUE_FIELD_IDS = {
+    name: "queue-name",
+    prompt: "queue-prompt",
+    maxCont: "queue-max-cont",
+    maxRetries: "queue-max-retries",
+  };
+
+  const QUEUE_ERROR_IDS = {
+    name: "queue-name-error",
+    prompt: "queue-prompt-error",
+    maxCont: "queue-max-cont-error",
+    maxRetries: "queue-max-retries-error",
+  };
+
+  function queueFormValues() {
+    const value = (id) => {
+      const element = $(id);
+      return element ? element.value : "";
+    };
+    const checked = (id) => {
+      const element = $(id);
+      return Boolean(element && element.checked);
+    };
+    return {
+      name: value("queue-name"),
+      provider: value("queue-provider"),
+      chat: value("queue-chat"),
+      chatId: value("queue-chat-id"),
+      scheduling: value("queue-scheduling"),
+      completion: value("queue-completion"),
+      maxCont: value("queue-max-cont"),
+      maxRetries: value("queue-max-retries"),
+      autoCont: checked("queue-auto-cont"),
+      enabled: checked("queue-enabled"),
+      prompt: value("queue-prompt"),
+      contPrompt: value("queue-cont-prompt"),
+      attachments: Array.isArray(ui.queueEditAttachments)
+        ? ui.queueEditAttachments.slice()
+        : [],
+    };
+  }
+
+  function queueFormSnapshot() {
+    const values = queueFormValues();
+    if (typeof ACCLogic.queueFormSnapshot === "function") {
+      return ACCLogic.queueFormSnapshot(values);
+    }
+    return values;
+  }
+
+  function updateQueueFormDirty() {
+    if (!ui.queueFormOpen) {
+      ui.queueFormDirty = false;
+      return;
+    }
+    ui.queueFormDirty =
+      typeof ACCLogic.isQueueFormDirty === "function" && ui.queueFormInitial
+        ? ACCLogic.isQueueFormDirty(ui.queueFormInitial, queueFormValues())
+        : false;
+  }
+
+  function setQueueFormFeedback(text, tone = "") {
+    const feedback = $("queue-form-feedback");
+    if (!feedback) return;
+    feedback.textContent = text || "";
+    feedback.className = `form-feedback${tone ? ` is-${tone}` : ""}`;
+  }
+
+  function clearQueueFormErrors() {
+    Object.values(QUEUE_ERROR_IDS).forEach((id) => {
+      const error = $(id);
+      if (!error) return;
+      error.textContent = "";
+      error.hidden = true;
+    });
+    Object.values(QUEUE_FIELD_IDS).forEach((id) => {
+      const field = $(id);
+      if (field) field.removeAttribute("aria-invalid");
+    });
+  }
+
+  function clearQueueFieldError(fieldId) {
+    const key = Object.keys(QUEUE_FIELD_IDS).find(
+      (name) => QUEUE_FIELD_IDS[name] === fieldId,
+    );
+    if (!key) return;
+    const error = $(QUEUE_ERROR_IDS[key]);
+    if (error) {
+      error.textContent = "";
+      error.hidden = true;
+    }
+    const field = $(fieldId);
+    if (field) field.removeAttribute("aria-invalid");
+    const feedback = $("queue-form-feedback");
+    if (feedback && feedback.classList.contains("is-error")) {
+      setQueueFormFeedback("");
+    }
+  }
+
+  function showQueueFormErrors(errors) {
+    clearQueueFormErrors();
+    Object.entries(errors || {}).forEach(([key, message]) => {
+      const error = $(QUEUE_ERROR_IDS[key]);
+      if (error) {
+        error.textContent = message;
+        error.hidden = false;
+      }
+      const field = $(QUEUE_FIELD_IDS[key]);
+      if (field) field.setAttribute("aria-invalid", "true");
+    });
+  }
 
   function updateQueueAttachmentsLabel() {
     const label = $("queue-attachments-label");
@@ -2445,17 +2850,125 @@
       : [];
     if (!files.length) {
       label.textContent = "No images or files attached to this task.";
+    } else {
+      const names = files.slice(0, 4).map((path) => basename(path));
+      const more = files.length > 4 ? ` +${files.length - 4} more` : "";
+      label.textContent = `${files.length} attached: ${names.join(", ")}${more}`;
+    }
+    const maxFiles =
+      (ui.config && Number(ui.config.attachments_max_files)) || 8;
+    const maxMb =
+      (ui.config && Number(ui.config.attachments_max_file_mb)) || 25;
+    setText(
+      "queue-attachment-limits",
+      `Up to ${maxFiles} files, ${maxMb} MB each.`,
+    );
+    const list = $("queue-attachment-list");
+    if (!list) return;
+    list.innerHTML = "";
+    if (!files.length) {
+      list.hidden = true;
       return;
     }
-    const names = files.slice(0, 4).map((path) => basename(path));
-    const more = files.length > 4 ? ` +${files.length - 4} more` : "";
-    label.textContent = `${files.length} attached: ${names.join(", ")}${more}`;
+    list.hidden = false;
+    const providerSelect = $("queue-provider");
+    const formProvider = providerSelect ? providerSelect.value : "";
+    files.forEach((path, index) => {
+      const baseInfo = attachmentInfo(path, index);
+      const meta = Array.isArray(ui.queueEditMetadata)
+        ? ui.queueEditMetadata[index]
+        : null;
+      const info =
+        meta && (!meta.name || meta.name === basename(path))
+          ? { ...baseInfo, ...meta, path }
+          : baseInfo;
+      const item = document.createElement("div");
+      item.className = "queue-attachment-item";
+      const name = document.createElement("span");
+      name.className = "queue-attachment-name";
+      name.textContent = basename(path);
+      name.title = path;
+      const badge = document.createElement("span");
+      badge.className = "attachment-badge";
+      const kind = info.kind || "document";
+      if (info.exists === false) {
+        badge.textContent = "Missing";
+        badge.classList.add("is-warn");
+        badge.title = "File not found on disk.";
+      } else if (
+        kind === "unsupported" ||
+        formProvider === "terminal" ||
+        (kind === "image" && info.supported === false)
+      ) {
+        badge.textContent = "Unsupported";
+        badge.classList.add("is-warn");
+        badge.title =
+          formProvider === "terminal"
+            ? "This provider cannot receive attachments."
+            : "This file type cannot be attached.";
+      } else if (kind === "image") {
+        badge.textContent = "Image";
+        badge.classList.add("is-ok");
+        badge.title = "Uploads with the message.";
+      } else {
+        badge.textContent = "Manual attach";
+        badge.classList.add("is-warn");
+        badge.title = "Pauses the task so you can attach it in the app.";
+      }
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "btn btn-ghost btn-tiny";
+      remove.textContent = "Remove";
+      remove.setAttribute(
+        "aria-label",
+        `Remove ${basename(path)} from this task`,
+      );
+      remove.addEventListener("click", () => {
+        const next = ui.queueEditAttachments.filter(
+          (_item, itemIndex) => itemIndex !== index,
+        );
+        ui.queueEditAttachments = next;
+        if (Array.isArray(ui.queueEditMetadata)) {
+          ui.queueEditMetadata.splice(index, 1);
+        }
+        updateQueueAttachmentsLabel();
+        updateQueueFormDirty();
+      });
+      item.append(name, badge, remove);
+      list.appendChild(item);
+    });
   }
 
-  function openQueueForm(job = null) {
+  function openQueueForm(job = null, metadata = null) {
     const form = $("queue-form");
-    if (!form || !ui.config) return;
+    if (!form) return;
+    if (!ui.config) {
+      showToast(
+        "The automation engine is not connected yet. Try again in a moment.",
+        true,
+      );
+      return;
+    }
+    if (ui.queueFormOpen && ui.queueFormDirty) {
+      if (!window.confirm("Discard unsaved changes to this task?")) return;
+    }
+    ui.queueSubmitting = false;
+    clearQueueFormErrors();
+    setQueueFormFeedback("");
     const editing = Boolean(job && job.id);
+    const queueJobEntry = editing
+      ? sortedQueueJobs().find((item) => item && item.id === job.id)
+      : null;
+    const jobMetadata = editing
+      ? Array.isArray(metadata)
+        ? metadata
+        : Array.isArray(job.attachment_metadata)
+          ? job.attachment_metadata
+          : queueJobEntry && Array.isArray(queueJobEntry.attachment_metadata)
+            ? queueJobEntry.attachment_metadata
+            : []
+      : [];
+    ui.queueEditMetadata = jobMetadata.slice();
     const terminal = (ui.config.app_target || "claude") === "terminal";
     $("queue-edit-id").value = editing ? job.id : "";
     const formTitle = $("queue-form-title");
@@ -2497,28 +3010,63 @@
     updateQueueAttachmentsLabel();
     refreshMarkdownPreview($("queue-prompt"), true);
     refreshMarkdownPreview($("queue-cont-prompt"), true);
+    const advanced = $("queue-advanced");
+    if (advanced) {
+      const customAdvanced =
+        editing &&
+        (job.scheduling_policy === "manual" ||
+          job.completion_policy === "after_response" ||
+          Boolean(job.auto_continuation) ||
+          Boolean(job.chat_id) ||
+          Number(job.max_continuations) !==
+            Number(ui.config.queue_max_continuations ?? 1) ||
+          Number(job.max_retries) !== Number(ui.config.queue_max_retries ?? 3));
+      advanced.open = Boolean(customAdvanced);
+    }
+    const save = $("queue-save");
+    if (save) {
+      save.disabled = false;
+      save.textContent = editing ? "Save changes" : "Create task";
+    }
+    const cancel = $("queue-cancel-edit");
+    if (cancel) cancel.disabled = false;
     form.hidden = false;
     ui.queueFormOpen = true;
+    ui.queueFormInitial = queueFormSnapshot();
+    ui.queueFormDirty = false;
     const toggle = $("queue-add-toggle");
     if (toggle) {
       toggle.textContent = "Close form";
       toggle.setAttribute("aria-expanded", "true");
     }
-    $("queue-save").textContent = editing ? "Save changes" : "Create task";
+    const scrollArea = form.querySelector(".queue-form-scroll");
+    if (scrollArea) scrollArea.scrollTop = 0;
+    const nameInput = $("queue-name");
+    if (nameInput) nameInput.focus({ preventScroll: true });
     form.scrollIntoView({ block: "nearest" });
-    $("queue-name").focus();
   }
 
-  function closeQueueForm() {
+  function closeQueueForm(force = false) {
+    if (ui.queueSubmitting && !force) return false;
+    if (!force && ui.queueFormOpen && ui.queueFormDirty) {
+      if (!window.confirm("Discard unsaved changes to this task?")) return false;
+    }
     const form = $("queue-form");
     if (form) form.hidden = true;
     ui.queueFormOpen = false;
+    ui.queueFormDirty = false;
+    ui.queueFormInitial = null;
+    ui.queueSubmitting = false;
     ui.queueEditAttachments = [];
+    ui.queueEditMetadata = [];
+    clearQueueFormErrors();
+    setQueueFormFeedback("");
     const toggle = $("queue-add-toggle");
     if (toggle) {
       toggle.textContent = "New";
       toggle.setAttribute("aria-expanded", "false");
     }
+    return true;
   }
 
   async function editQueueJob(jobId) {
@@ -2527,7 +3075,12 @@
         `/api/queue/job?job_id=${encodeURIComponent(jobId)}`,
       );
       if (!result || !result.job) throw new Error("Job not found");
-      openQueueForm(result.job);
+      openQueueForm(
+        result.job,
+        Array.isArray(result.job.attachment_metadata)
+          ? result.job.attachment_metadata
+          : null,
+      );
     } catch (error) {
       showToast(`Could not load the job: ${error.message}`, true);
     }
@@ -2535,29 +3088,64 @@
 
   async function submitQueueForm(event) {
     if (event) event.preventDefault();
-    if (!ui.config) return;
+    if (!ui.config || !ui.queueFormOpen || ui.queueSubmitting) return;
     const id = $("queue-edit-id").value.trim();
-    const maxCont = Number.parseInt($("queue-max-cont").value, 10);
-    const maxRetries = Number.parseInt($("queue-max-retries").value, 10);
+    const values = queueFormValues();
+    const errors =
+      typeof ACCLogic.validateQueueForm === "function"
+        ? ACCLogic.validateQueueForm(values)
+        : {};
+    if (Object.keys(errors).length) {
+      showQueueFormErrors(errors);
+      setQueueFormFeedback(
+        "Fix the highlighted fields before saving.",
+        "error",
+      );
+      const firstKey =
+        typeof ACCLogic.firstInvalidQueueField === "function"
+          ? ACCLogic.firstInvalidQueueField(errors) ||
+            Object.keys(errors)[0]
+          : Object.keys(errors)[0];
+      if (firstKey === "maxCont" || firstKey === "maxRetries") {
+        const advanced = $("queue-advanced");
+        if (advanced) advanced.open = true;
+      }
+      const firstField = $(QUEUE_FIELD_IDS[firstKey]);
+      if (firstField) firstField.focus();
+      return;
+    }
+    showQueueFormErrors({});
+    ui.queueSubmitting = true;
+    const save = $("queue-save");
+    const cancel = $("queue-cancel-edit");
+    const originalSaveLabel = save ? save.textContent : "";
+    if (save) {
+      save.disabled = true;
+      save.textContent = "Saving…";
+    }
+    if (cancel) cancel.disabled = true;
+    setQueueFormFeedback("Saving…", "info");
+    const maxCont = Number.parseInt(values.maxCont, 10);
+    const maxRetries = Number.parseInt(values.maxRetries, 10);
     const payload = {
       action: id ? "update" : "add",
-      name: $("queue-name").value.trim(),
-      provider: $("queue-provider").value,
-      chat_name: $("queue-chat").value.trim(),
-      chat_id: $("queue-chat-id").value.trim(),
-      prompt: $("queue-prompt").value.trim(),
-      continuation_prompt: $("queue-cont-prompt").value.trim(),
+      name: values.name.trim(),
+      provider: values.provider,
+      chat_name: values.chat.trim(),
+      chat_id: values.chatId.trim(),
+      prompt: values.prompt.trim(),
+      continuation_prompt: values.contPrompt.trim(),
       attachments: ui.queueEditAttachments.slice(),
-      scheduling_policy: $("queue-scheduling").value,
-      completion_policy: $("queue-completion").value,
-      auto_continuation: $("queue-auto-cont").checked,
+      scheduling_policy: values.scheduling,
+      completion_policy: values.completion,
+      auto_continuation: values.autoCont,
       max_continuations: Number.isFinite(maxCont) ? maxCont : 1,
       max_retries: Number.isFinite(maxRetries) ? maxRetries : 3,
     };
     if (id) {
       payload.job_id = id;
     } else {
-      payload.enabled = $("queue-enabled").checked;
+      payload.enabled = values.enabled;
     }
     try {
       const result = await api("/api/queue/action", {
@@ -2565,10 +3153,29 @@
         body: payload,
       });
       if (result && result.queue) ui.queue = normalizeQueue(result.queue);
-      closeQueueForm();
+      ui.queueSubmitting = false;
+      if (save) {
+        save.disabled = false;
+        save.textContent = originalSaveLabel;
+      }
+      if (cancel) cancel.disabled = false;
+      setQueueFormFeedback(
+        id ? "Saved — task updated." : "Saved — task added to the task tray.",
+        "ok",
+      );
+      ui.queueFormDirty = false;
+      ui.queueFormInitial = null;
+      closeQueueForm(true);
       renderQueue();
-      showToast(id ? "Task updated." : "Task added to the tray.");
+      showToast(id ? "Task updated." : "Task added to the task tray.");
     } catch (error) {
+      ui.queueSubmitting = false;
+      if (save) {
+        save.disabled = false;
+        save.textContent = originalSaveLabel;
+      }
+      if (cancel) cancel.disabled = false;
+      setQueueFormFeedback(`Could not save: ${error.message}`, "error");
       showToast(`Could not save the task: ${error.message}`, true);
     }
   }
@@ -2576,13 +3183,21 @@
   function addQueueAttachmentPaths(paths) {
     if (!Array.isArray(paths)) return;
     const existing = new Set(ui.queueEditAttachments);
+    let added = 0;
     paths.forEach((path) => {
       if (typeof path === "string" && path && !existing.has(path)) {
         existing.add(path);
         ui.queueEditAttachments.push(path);
+        added += 1;
       }
     });
+    if (added && Array.isArray(ui.queueEditMetadata)) {
+      for (let index = 0; index < added; index += 1) {
+        ui.queueEditMetadata.push(null);
+      }
+    }
     updateQueueAttachmentsLabel();
+    updateQueueFormDirty();
   }
 
   function useCurrentAttachmentsForQueue() {
@@ -2598,8 +3213,9 @@
     const hint = $("queue-chat-hint");
     if (hint) {
       hint.textContent =
-        "Destination cleared: this task uses whichever chat is open when it runs. Open a new chat in the app first to target it.";
+        "Destination cleared: this task uses whichever chat is already open when it runs. AutoClaudeContinue does not create a new chat — open one in the provider app first if you want a fresh chat.";
     }
+    updateQueueFormDirty();
     $("queue-chat").focus();
   }
 
@@ -2729,6 +3345,10 @@
         ? "Turn the permission assistant off."
         : "Turn the permission assistant on for the confirmed target window.";
     }
+    const emergency = $("permission-emergency");
+    if (emergency) {
+      emergency.hidden = permission.state !== "watching";
+    }
 
     const summary = $("permission-summary");
     if (summary) {
@@ -2764,6 +3384,15 @@
       }
     }
 
+    const metaStrip = $("permission-meta-strip");
+    if (metaStrip) {
+      metaStrip.hidden = !(
+        permission.target_confirmed ||
+        permission.watched_app ||
+        permission.state === "watching" ||
+        permission.state === "paused"
+      );
+    }
     $("permission-watched-app").textContent = permission.watched_app
       ? queueProviderLabel(permission.watched_app)
       : "—";
@@ -2797,6 +3426,8 @@
     if (!observed || !observed.app) {
       panel.hidden = true;
       ui.lastPermissionObservedKey = "";
+      const addButton = $("permission-add-rule");
+      if (addButton) addButton.disabled = true;
       return;
     }
     panel.hidden = false;
@@ -2814,7 +3445,6 @@
     $("permission-observed-text").textContent =
       observed.prompt_label || "(empty prompt label)";
     const select = $("permission-rule-button");
-    const previous = select.value;
     select.innerHTML = "";
     if (!buttons.length) {
       const option = document.createElement("option");
@@ -2822,15 +3452,21 @@
       option.textContent = "No buttons observed";
       select.appendChild(option);
     } else {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Choose exact button label…";
+      select.appendChild(placeholder);
       buttons.forEach((label) => {
         const option = document.createElement("option");
         option.value = label;
         option.textContent = label;
         select.appendChild(option);
       });
-      if (buttons.includes(previous)) select.value = previous;
+      // Never preselect a button label: adding a rule must be explicit.
+      select.value = "";
     }
-    $("permission-add-rule").disabled = !buttons.length;
+    const addButton = $("permission-add-rule");
+    if (addButton) addButton.disabled = !select.value;
     const fingerprint = String(observed.fingerprint || "");
     $("permission-observed-fingerprint").textContent = fingerprint
       ? `Dialog fingerprint ${fingerprint.slice(0, 16)}… · rule matches this exact layout, prompt text, and button.`
@@ -2943,20 +3579,27 @@
   }
 
   async function permissionAction(action, payload = {}) {
-    const result = await api("/api/permission/action", {
-      method: "POST",
-      body: { action, ...payload },
-    });
-    if (result && result.permission) {
-      ui.permission = normalizePermission(result.permission);
-      renderPermissionAssistant();
+    if (ui.permissionBusy) return null;
+    ui.permissionBusy = true;
+    try {
+      const result = await api("/api/permission/action", {
+        method: "POST",
+        body: { action, ...payload },
+      });
+      if (result && result.permission) {
+        ui.permission = normalizePermission(result.permission);
+        renderPermissionAssistant();
+      }
+      return result;
+    } finally {
+      ui.permissionBusy = false;
     }
-    return result;
   }
 
   async function scanPermissionTargets() {
     try {
       const result = await permissionAction("targets");
+      if (!result) return;
       const targets = Array.isArray(result && result.targets)
         ? result.targets
         : [];
@@ -3009,11 +3652,12 @@
       return;
     }
     try {
-      await permissionAction("confirm_target", {
+      const result = await permissionAction("confirm_target", {
         app: selected.dataset.app,
         window_handle: Number(selected.dataset.windowHandle),
         project,
       });
+      if (!result) return;
       showToast(
         "Target window confirmed. Turn the Permission assistant toggle on to start watching.",
       );
@@ -3031,7 +3675,11 @@
       return;
     }
     try {
-      await permissionAction("enable", { enabled });
+      const result = await permissionAction("enable", { enabled });
+      if (!result) {
+        setSwitch(toggle, permission.enabled);
+        return;
+      }
       if (enabled) {
         const previewOnly = Boolean(
           ui.config && ui.config.permission_assistant_preview_only !== false,
@@ -3052,7 +3700,8 @@
 
   async function emergencyPausePermission() {
     try {
-      await permissionAction("emergency_pause");
+      const result = await permissionAction("emergency_pause");
+      if (!result) return;
       showToast("Permission assistant emergency paused.");
     } catch (error) {
       showToast(`Could not pause the permission assistant: ${error.message}`, true);
@@ -3068,7 +3717,8 @@
       return;
     }
     try {
-      await permissionAction("clear_target");
+      const result = await permissionAction("clear_target");
+      if (!result) return;
       showToast("Permission assistant target cleared.");
     } catch (error) {
       showToast(`Could not clear the target: ${error.message}`, true);
@@ -3097,13 +3747,14 @@
     } · ${observed.project || "no project"}?`;
     if (!window.confirm(summary)) return;
     try {
-      await permissionAction("add_rule", {
+      const result = await permissionAction("add_rule", {
         app: observed.app,
         project: observed.project || "",
         operation_label: operationLabel,
         button_label: buttonLabel,
         dialog_fingerprint: observed.fingerprint || "",
       });
+      if (!result) return;
       showToast("Narrow allowlist rule added.");
     } catch (error) {
       showToast(`Could not add the rule: ${error.message}`, true);
@@ -3116,7 +3767,8 @@
       return;
     }
     try {
-      await permissionAction("revoke_rule", { rule_id: ruleId });
+      const result = await permissionAction("revoke_rule", { rule_id: ruleId });
+      if (!result) return;
       showToast("Allowlist rule revoked.");
     } catch (error) {
       showToast(`Could not revoke the rule: ${error.message}`, true);
@@ -3128,7 +3780,8 @@
       return;
     }
     try {
-      await permissionAction("clear_history");
+      const result = await permissionAction("clear_history");
+      if (!result) return;
       showToast("Permission approval history cleared.");
     } catch (error) {
       showToast(`Could not clear the history: ${error.message}`, true);
@@ -3139,8 +3792,10 @@
     const list = $("activity-list");
     list.innerHTML = "";
     if (!ui.activity.length) {
-      list.innerHTML =
-        '<div class="activity-empty">Nothing yet. The app will log what it does here.</div>';
+      const empty = document.createElement("div");
+      empty.className = "activity-empty";
+      empty.textContent = "Nothing yet. The app will log what it does here.";
+      list.appendChild(empty);
       return;
     }
     ui.activity.slice(-120).forEach((entry) => {
@@ -3388,15 +4043,28 @@
       ui.sendTimer = null;
     }
     const button = $("send-now");
-    button.disabled = false;
     button.textContent = "Send now";
+    renderPausedState();
   }
 
   async function sendNow() {
     if (ui.sendPending) return;
+    const blocked = sendBlockedReason();
+    if (blocked) {
+      showToast(blocked, true);
+      renderPausedState();
+      return;
+    }
     const message = $("message-box").value.trim();
     if (!message) {
       showToast("Write a message before sending.");
+      return;
+    }
+    if (
+      !window.confirm(
+        `Send this message now to ${currentSendDestination()}? It will be submitted once.`,
+      )
+    ) {
       return;
     }
     ui.sendPending = true;
@@ -3414,6 +4082,7 @@
         ui.config = result.config;
         renderConfig(result.config, { preserveFocus: true });
       }
+      showToast("Send requested — watch the status panel for the result.");
     } catch (error) {
       showToast(`Could not send: ${error.message}`, true);
       resetSendButton();
@@ -3604,10 +4273,9 @@
     const value = UI_SCALES.includes(Number(scale)) ? Number(scale) : 100;
     document.documentElement.style.setProperty("--ui-scale", value / 100);
     document.querySelectorAll("[data-scale]").forEach((button) => {
-      button.classList.toggle(
-        "is-active",
-        Number(button.dataset.scale) === value,
-      );
+      const active = Number(button.dataset.scale) === value;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
     });
     if (invoke) {
       invoke("apply_ui_scale", { scale: value }).catch(() => {});
@@ -3617,6 +4285,33 @@
       appendActivity({
         time: timeStamp(),
         message: `Interface scale set to ${value}%.`,
+      });
+    }
+  }
+
+  function applyFont(font, persist = false) {
+    const value =
+      typeof ACCLogic.normalizeFont === "function"
+        ? ACCLogic.normalizeFont(font)
+        : String(font || "system").toLowerCase() === "opendyslexic"
+          ? "opendyslexic"
+          : "system";
+    document.documentElement.dataset.font = value;
+    document.querySelectorAll("button[data-font]").forEach((button) => {
+      const active = button.dataset.font === value;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    if (persist) {
+      saveConfig({ font_family: value }, { silent: true }).then((saved) => {
+        if (saved) settingsSaved();
+      });
+      appendActivity({
+        time: timeStamp(),
+        message:
+          value === "opendyslexic"
+            ? "OpenDyslexic text font enabled."
+            : "System text font enabled.",
       });
     }
   }
@@ -3696,25 +4391,43 @@
     if (!PAGE_META[page]) return;
     ui.page = page;
     document.querySelectorAll(".nav-item").forEach((button) => {
-      button.classList.toggle("is-active", button.dataset.page === page);
+      const active = button.dataset.page === page;
+      button.classList.toggle("is-active", active);
+      if (active) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
     });
     document.querySelectorAll(".page").forEach((section) => {
       section.classList.toggle("is-active", section.id === `page-${page}`);
     });
-    $("page-title").textContent = PAGE_META[page][0];
-    $("page-subtitle").textContent = PAGE_META[page][1];
+    setText("page-title", PAGE_META[page][0]);
+    setText("page-subtitle", PAGE_META[page][1]);
     if (page === "settings" && !ui.chats.length) {
       refreshChats(true);
+    } else if (page === "tasks") {
+      renderQueue();
+    } else if (page === "about") {
+      renderUpdate();
     }
+  }
+
+  function bindSwitchKeyboard(element) {
+    if (!element) return;
+    element.addEventListener("keydown", (event) => {
+      if (event.key !== " " && event.key !== "Enter") return;
+      event.preventDefault();
+      element.click();
+    });
   }
 
   function bindSwitch(id, handler) {
     const element = $(id);
+    if (!element) return;
     element.addEventListener("click", () => {
       const next = !isSwitchOn(element);
       setSwitch(element, next);
       handler(next);
     });
+    bindSwitchKeyboard(element);
   }
 
   function bindStaticHandlers() {
@@ -3765,6 +4478,22 @@
       });
     });
 
+    document.querySelectorAll("button[data-font]").forEach((button) => {
+      button.addEventListener("click", () => {
+        applyFont(button.dataset.font, true);
+      });
+    });
+
+    $("home-new-task").addEventListener("click", () => {
+      showPage("tasks");
+      openQueueForm(null);
+    });
+    $("home-open-tasks").addEventListener("click", () => showPage("tasks"));
+    $("home-open-tasks-card").addEventListener("click", () => showPage("tasks"));
+    $("home-attention-action").addEventListener(
+      "click",
+      handleHomeAttentionAction,
+    );
     $("send-now").addEventListener("click", sendNow);
     $("check-status").addEventListener("click", checkStatus);
     $("pause-automation").addEventListener("click", () => {
@@ -3794,8 +4523,18 @@
       if (ui.queueFormOpen) closeQueueForm();
       else openQueueForm(null);
     });
-    $("queue-cancel-edit").addEventListener("click", closeQueueForm);
+    $("queue-cancel-edit").addEventListener("click", () => closeQueueForm());
+    $("queue-list").addEventListener("click", onQueueListClick);
     $("queue-form").addEventListener("submit", submitQueueForm);
+    const onQueueFormEdit = (event) => {
+      updateQueueFormDirty();
+      if (event.target && event.target.id) {
+        clearQueueFieldError(event.target.id);
+      }
+    };
+    $("queue-form").addEventListener("input", onQueueFormEdit);
+    $("queue-form").addEventListener("change", onQueueFormEdit);
+    $("queue-provider").addEventListener("change", updateQueueAttachmentsLabel);
     $("queue-dry-run").addEventListener("click", previewQueue);
     $("queue-use-current-chat").addEventListener("click", useCurrentChatForQueue);
     $("queue-pick-images").addEventListener("click", pickQueueImages);
@@ -3806,18 +4545,26 @@
     );
     $("queue-clear-attachments").addEventListener("click", () => {
       ui.queueEditAttachments = [];
+      ui.queueEditMetadata = [];
       updateQueueAttachmentsLabel();
+      updateQueueFormDirty();
     });
     $("permission-toggle").addEventListener("click", () => {
+      if (ui.permissionBusy) return;
       const toggle = $("permission-toggle");
       const next = !isSwitchOn(toggle);
       setSwitch(toggle, next);
       togglePermissionAssistant(next);
     });
+    bindSwitchKeyboard($("permission-toggle"));
     $("permission-emergency").addEventListener(
       "click",
       emergencyPausePermission,
     );
+    $("permission-rule-button").addEventListener("change", (event) => {
+      const addButton = $("permission-add-rule");
+      if (addButton) addButton.disabled = !event.target.value;
+    });
     $("permission-refresh-targets").addEventListener(
       "click",
       scanPermissionTargets,

@@ -75,6 +75,24 @@ class ConfigStoreTests(unittest.TestCase):
         store = ConfigStore(self.path)
         self.assertEqual(store.get().ui_scale, 100)
 
+    def test_font_family_defaults_to_system_for_old_configs(self):
+        self.write({"theme": "light"})
+        store = ConfigStore(self.path)
+        self.assertEqual(store.get().font_family, "system")
+
+    def test_font_family_is_persisted_and_restored(self):
+        store = ConfigStore(self.path)
+        store.update(font_family="opendyslexic")
+        again = ConfigStore(self.path).get()
+        self.assertEqual(again.font_family, "opendyslexic")
+
+    def test_invalid_font_family_falls_back_to_system(self):
+        self.write({"font_family": "comic-sans"})
+        store = ConfigStore(self.path)
+        self.assertEqual(store.get().font_family, "system")
+        store.update(font_family=42)
+        self.assertEqual(store.get().font_family, "system")
+
     def test_list_fields_are_tuples_and_legacy_message_becomes_preset(self):
         self.write({"message": "try again", "attachments": ["C:/tmp/a.png"]})
         store = ConfigStore(self.path)

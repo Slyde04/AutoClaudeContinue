@@ -750,6 +750,9 @@ class Backend:
         job = self.queue_store.job_for_edit(clean_id)
         if job is None:
             raise ValueError("Unknown job")
+        job["attachment_metadata"] = attachment_metadata(
+            job.get("attachments") or [], provider=job.get("provider") or "auto"
+        )
         return job
 
     @staticmethod
@@ -823,9 +826,14 @@ class Backend:
                     target, direction=direction, index=index
                 )
             elif clean_action == "send_now":
-                if self.store.get().automation_paused:
+                config = self.store.get()
+                if config.automation_paused:
                     raise ValueError(
                         "Automation is paused. Resume automation before sending."
+                    )
+                if config.dry_run:
+                    raise ValueError(
+                        "Dry run mode is on. Turn it off before sending."
                     )
                 self.queue_store.request_send(require_job())
             else:
@@ -941,8 +949,11 @@ class Backend:
         return self.updater.download()
 
     def send_now(self, message: str | None = None) -> Config:
-        if self.store.get().automation_paused:
+        current = self.store.get()
+        if current.automation_paused:
             raise ValueError("Automation is paused. Resume automation before sending.")
+        if current.dry_run:
+            raise ValueError("Dry run mode is on. Turn it off before sending.")
         if isinstance(message, str) and message.strip():
             self.update_config({"message": message.strip()})
         self.automator.submit("check_now")

@@ -591,6 +591,15 @@ class Automator(threading.Thread):
         # switch above still blocks it.
         if getattr(self, "_manual_send", False):
             self._manual_send = False
+            if config.dry_run:
+                self._emit_state(
+                    "dry_run",
+                    "Dry run preview",
+                    "Preview only - nothing is focused or sent.",
+                    color="blue",
+                )
+                self._next_timeout = min(float(config.poll_seconds), 5.0)
+                return
             self._send_now(config)
             return
 
@@ -1373,6 +1382,12 @@ class Automator(threading.Thread):
                 advance_gate_job_id=queue_store.advance_gate_job_id(),
                 provider_status={},
                 now=now,
+            )
+            self._emit_state(
+                "dry_run",
+                "Dry run preview",
+                "Preview only — nothing is focused or sent.",
+                color="blue",
             )
             self.events.put({"type": "queue_plan", "plan": plan})
             self._queue_publish()
